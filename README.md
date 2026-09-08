@@ -19,6 +19,10 @@
   <a href="#benchmarks">Benchmarks</a>
 </p>
 
+<p align="center">
+  <img src="screenshot.png" alt="TerraTerminal Screenshot" width="850">
+</p>
+
 > [!NOTE]  
 > **Terrat is currently under active development.**  
 > You might encounter bugs, rough edges, or missing terminal sequences. If you run into any issues or have suggestions, please feel free to [open an issue on GitHub](https://github.com/Kouroxsh/Terrat/issues)! Contributions and bug reports are very welcome.
