@@ -38,10 +38,10 @@ export const InstallSection: React.FC = () => {
             INSTALLATION &amp; CONFIGURATION
           </div>
           <h2 className="text-3xl sm:text-5xl font-bold tracking-tight text-white mb-3">
-            Install and run in seconds.
+            Install TerraTerminal.
           </h2>
           <p className="text-sm sm:text-base text-[#a9b1d6] max-w-2xl">
-            Because Terrat is written in 100% pure Go without CGO, building produces a single static binary with zero dependency friction on both Linux and Windows.
+            Terrat builds without CGO. The release process creates standalone binaries for Linux and Windows; Linux also needs an X11 server or XWayland to open a window.
           </p>
         </div>
 
@@ -60,9 +60,9 @@ export const InstallSection: React.FC = () => {
                 Installs binary directly to your <code>$GOPATH/bin</code>:
               </p>
               <div className="p-3 bg-[#13141c] border border-[#292e42] rounded-[2px] font-mono text-xs flex items-center justify-between gap-3">
-                <code className="text-[#c0caf5] select-all break-all">go install github.com/Kouroxsh/Terrat@latest</code>
+                <code className="text-[#c0caf5] select-all break-all">go install github.com/Kouroxsh/Terrat/cmd/terrat@latest</code>
                 <button
-                  onClick={() => copyToClipboard('go install github.com/Kouroxsh/Terrat@latest', 'go')}
+                  onClick={() => copyToClipboard('go install github.com/Kouroxsh/Terrat/cmd/terrat@latest', 'go')}
                   className="text-[#565f89] hover:text-[#c0caf5] transition-colors shrink-0"
                   title="Copy command"
                 >
@@ -107,7 +107,7 @@ cd Terrat &amp;&amp; make install
               </div>
             </div>
             <div className="mt-4 text-[11px] font-mono text-[#565f89]">
-              Installs to <code>~/.local/bin/terrat</code> and registers in app menu.
+              Installs to <code>~/go/bin/terrat</code> and registers in the app menu.
             </div>
           </div>
 

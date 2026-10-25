@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"terrat/internal/config"
-	"terrat/internal/platform"
-	"terrat/internal/terminal"
+	"github.com/Kouroxsh/Terrat/internal/config"
+	"github.com/Kouroxsh/Terrat/internal/platform"
+	"github.com/Kouroxsh/Terrat/internal/terminal"
 )
 
 func TestURLRegexDetection(t *testing.T) {

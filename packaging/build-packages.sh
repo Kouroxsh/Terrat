@@ -36,7 +36,7 @@ priority: "optional"
 maintainer: "Nightland4509 <nightlandcompany@proton.me>"
 description: "Lightweight pure Go high-performance terminal emulator"
 homepage: "https://github.com/Kouroxsh/Terrat"
-license: "MIT"
+license: "GPL-3.0-only"
 contents:
   - src: ${BIN_SRC}
     dst: /usr/bin/terrat

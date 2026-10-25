@@ -6,7 +6,7 @@ export const Navbar: React.FC = () => {
   const [copied, setCopied] = useState(false);
 
   const handleCopyInstall = () => {
-    navigator.clipboard.writeText('go install github.com/Kouroxsh/Terrat@latest');
+    navigator.clipboard.writeText('go install github.com/Kouroxsh/Terrat/cmd/terrat@latest');
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -23,7 +23,7 @@ export const Navbar: React.FC = () => {
         {/* Navigation Links */}
         <div className="hidden md:flex items-center gap-8 font-mono text-xs uppercase tracking-wider text-[#565f89]">
           <a href="#architecture" className="hover:text-[#c0caf5] transition-colors">Architecture</a>
-          <a href="#benchmarks" className="hover:text-[#c0caf5] transition-colors">Benchmarks</a>
+          <a href="#platforms" className="hover:text-[#c0caf5] transition-colors">Platforms</a>
           <a href="#features" className="hover:text-[#c0caf5] transition-colors">Features</a>
           <a href="#themes" className="hover:text-[#c0caf5] transition-colors">Themes</a>
           <a href="#install" className="hover:text-[#c0caf5] transition-colors">Install</a>
