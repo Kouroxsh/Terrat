@@ -1,0 +1,47 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+# softprops/action-gh-release needs write access to create the release
+# and upload assets.
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build packages and publish release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          # Reads the `go` directive from go.mod (currently 1.23.0).
+          go-version-file: go.mod
+
+      - name: Install nfpm
+        # Same version packaging/build-packages.sh pins (NFPM_VERSION).
+        # The script also self-installs it if missing; installing here
+        # makes the version explicit in the workflow.
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
+
+      - name: Build packages
+        # Pass the tag as VERSION: the Makefile strips a leading `v`
+        # and build-packages.sh does the same, so `v3.0.5` builds
+        # packages stamped 3.0.5. Without this, `make package` would
+        # use the (possibly stale) VERSION file instead of the tag.
+        run: make package VERSION=${{ github.ref_name }}
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          # dist/ holds per-arch .deb, .rpm, .pkg.tar.zst, .tar.gz
+          # plus checksums.txt (see packaging/build-packages.sh).
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
