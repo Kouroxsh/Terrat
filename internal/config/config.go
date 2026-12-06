@@ -19,6 +19,8 @@ type Config struct {
 	Diagnostics    bool    `json:"diagnostics"`
 	SanitizePaste  bool    `json:"sanitize_paste"`
 	BracketedPaste bool    `json:"bracketed_paste"`
+	// Welcomed is set once the first-run welcome has been completed.
+	Welcomed bool `json:"welcomed"`
 
 	path string
 }
@@ -145,6 +147,11 @@ func Load() *Config {
 	if v, ok := raw["bracketed_paste"]; ok {
 		if json.Unmarshal(v, &boolean) == nil {
 			cfg.BracketedPaste = boolean
+		}
+	}
+	if v, ok := raw["welcomed"]; ok {
+		if json.Unmarshal(v, &boolean) == nil {
+			cfg.Welcomed = boolean
 		}
 	}
 
