@@ -1,31 +1,27 @@
 import React from 'react';
-import { GithubIcon } from './GithubIcon';
+import { REPO, VERSION } from '../version';
 
-export const Footer: React.FC = () => {
-  return (
-    <footer className="py-10 bg-[#13141c] text-[#565f89] font-mono text-xs hairline-t">
-      <div className="max-w-7xl mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <img src="./icon.png" alt="Terrat Logo" className="w-5 h-5" />
-          <div>
-            <span className="text-[#c0caf5] font-semibold">Terrat</span> &mdash; Go terminal emulator for Linux
-          </div>
-        </div>
+const LINKS: [string, string][] = [
+  ['Shortcuts', `${REPO}#keyboard-shortcuts`],
+  ['Configuration', `${REPO}#configuration`],
+  ['Benchmarks', `${REPO}#benchmarks`],
+  ['Report a bug', `${REPO}/issues`],
+];
 
-        <div className="flex items-center gap-5 text-[11px]">
-          <span>MIT License</span>
-          <span className="text-[#292e42]">&bull;</span>
-          <a
-            href="https://github.com/Kouroxsh/Terrat"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="hover:text-[#c0caf5] transition-colors flex items-center gap-1.5 text-[#7aa2f7]"
-          >
-            <GithubIcon className="w-3.5 h-3.5" />
-            <span>github.com/Kouroxsh/Terrat</span>
-          </a>
-        </div>
+export const Footer: React.FC = () => (
+  <footer className="max-w-[1600px] mx-auto px-6 lg:px-12">
+    <div className="border-t border-line py-10 flex flex-col sm:flex-row gap-6 sm:items-center justify-between text-sm">
+      <div className="flex items-center gap-2.5 text-dim">
+        <img src="./icon.png" alt="" className="w-5 h-5" />
+        <span>terrat v{VERSION} · MIT license</span>
       </div>
-    </footer>
-  );
-};
+      <nav className="flex flex-wrap gap-x-6 gap-y-2 text-faint">
+        {LINKS.map(([label, href]) => (
+          <a key={label} href={href} className="hover:text-paper transition-colors">
+            {label}
+          </a>
+        ))}
+      </nav>
+    </div>
+  </footer>
+);
