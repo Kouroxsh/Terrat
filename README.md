@@ -4,24 +4,26 @@
   <b>A small, fast terminal for Linux that catches your typos before you hit Enter.</b>
   <br>
   <sub>Pure Go, no CGO.</sub>
-  <br>
-  <i>v3.0.4 &bull; X11 / XWayland</i>
 </p>
 
 <p align="center">
-  <a href="#why-another-terminal">Why</a> &bull;
-  <a href="#what-it-does">Features</a> &bull;
-  <a href="#keyboard-shortcuts">Shortcuts</a> &bull;
-  <a href="#usage">Usage</a> &bull;
-  <a href="#configuration">Configuration</a> &bull;
-  <a href="#install">Install</a> &bull;
-  <a href="#benchmarks">Benchmarks</a> &bull;
-  <a href="#license">License</a>
+  <a href="https://github.com/Kouroxsh/Terrat/releases/latest"><img src="https://img.shields.io/github/v/release/Kouroxsh/Terrat" alt="Latest release"></a>
+  <img src="https://img.shields.io/github/go-mod/go-version/Kouroxsh/Terrat" alt="Go version">
+  <img src="https://img.shields.io/badge/platform-Linux%20(X11%20%2F%20XWayland)-blue" alt="Platform: Linux, X11 or XWayland">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Kouroxsh/Terrat" alt="License"></a>
 </p>
 
 <p align="center">
   <img src="assets/demo.gif" alt="Terrat in action: ghost text, typo fixes, Persian and Arabic text, tabs" width="850">
 </p>
+
+Try it from source (needs Go 1.23+):
+
+```bash
+git clone https://github.com/Kouroxsh/Terrat.git && cd Terrat && make install
+```
+
+This installs `terrat` to `~/go/bin` with a desktop entry. Or grab a `.deb`, `.rpm`, Arch package or tarball from [Releases](https://github.com/Kouroxsh/Terrat/releases/latest). More options under [Install](#install).
 
 ---
 
