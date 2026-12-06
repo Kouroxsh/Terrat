@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="Terrat screenshot" width="850">
+  <img src="assets/demo.gif" alt="Terrat in action: ghost text, typo fixes, Persian and Arabic text, tabs" width="850">
 </p>
 
 ---
