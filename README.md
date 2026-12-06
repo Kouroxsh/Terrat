@@ -1,9 +1,11 @@
 <h1 align="center">Terrat</h1>
 
 <p align="center">
-  <b>A terminal emulator for Linux, written in pure Go. No CGO.</b>
+  <b>A small, fast terminal for Linux that catches your typos before you hit Enter.</b>
   <br>
-  <i>v3.0.3 &bull; X11 / XWayland</i>
+  <sub>Pure Go, no CGO.</sub>
+  <br>
+  <i>v3.0.4 &bull; X11 / XWayland</i>
 </p>
 
 <p align="center">
