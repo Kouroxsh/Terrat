@@ -62,6 +62,7 @@ func main() {
 	fontSizeFlag := fs.Float64("font-size", 0.0, "Font size in points (defaults to config)")
 	themeFlag := fs.String("theme", "", "Color theme override (tokyo-night, catppuccin-mocha, minecraft, tokyo-day, solarized-light)")
 	shellFlag := fs.String("shell", "", "Default shell override (e.g., bash, zsh)")
+	welcomeFlag := fs.Bool("welcome", false, "Show the first-run welcome again")
 
 	if err := fs.Parse(remainingArgs); err != nil {
 		if err == flag.ErrHelp {
@@ -105,6 +106,10 @@ func main() {
 		os.Exit(1)
 	}
 	defer a.Close()
+
+	if !appConfig.Welcomed || *welcomeFlag {
+		a.StartWelcome()
+	}
 
 	if err := a.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "Error running TerraTerminal: %v\n", err)

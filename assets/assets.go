@@ -11,3 +11,10 @@ var IconPNG []byte
 //
 //go:embed fonts/IBMPlexSansArabic-Medium.ttf
 var ArabicFontTTF []byte
+
+// MonoFontTTF is IBM Plex Mono Medium (SIL Open Font License 1.1, see
+// fonts/IBMPlexMono-LICENSE.txt), the typeface of the Terrat logo. The
+// first-run welcome draws its logo motion and questions with it.
+//
+//go:embed fonts/IBMPlexMono-Medium.ttf
+var MonoFontTTF []byte

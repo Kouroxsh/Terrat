@@ -165,6 +165,11 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 	if _, isClose := ev.(platform.CloseRequestEvent); isClose {
 		return true
 	}
+	if a.welcome != nil {
+		if handled, exit := a.handleWelcomeEvent(ev, pendingEvent, xEventCh); handled {
+			return exit
+		}
+	}
 	if a.activePane() == nil {
 		return false
 	}

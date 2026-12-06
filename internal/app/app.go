@@ -21,6 +21,7 @@ import (
 	"github.com/Kouroxsh/Terrat/internal/pty"
 	"github.com/Kouroxsh/Terrat/internal/render"
 	"github.com/Kouroxsh/Terrat/internal/terminal"
+	"github.com/Kouroxsh/Terrat/internal/welcome"
 )
 
 const (
@@ -103,6 +104,12 @@ type App struct {
 
 	closeOnce sync.Once
 	exitCode  int
+
+	// welcome is the first-run experience; while it is set it owns the
+	// window and the input.
+	welcome        *welcome.Welcome
+	welcomeSnap    []byte
+	welcomeOpacity float64
 }
 
 func NewApp(cfg *config.Config, initialTitle string, customCmd []string) (*App, error) {
@@ -664,9 +671,21 @@ func (a *App) scrollToActiveMatch() {
 }
 
 func (a *App) renderScreen(cursorBlink bool) {
+	if a.welcome != nil && a.win != nil {
+		a.renderWelcome()
+		return
+	}
+	if a.composeScreen(cursorBlink) && a.win != nil {
+		a.win.Blit(a.canvas.Pixels, a.currentWidth, a.currentHeight)
+	}
+}
+
+// composeScreen draws the terminal into the canvas without showing it. It
+// reports false when there is nothing to draw.
+func (a *App) composeScreen(cursorBlink bool) bool {
 	t := a.activeTab()
 	if t == nil || t.focused == nil {
-		return
+		return false
 	}
 	tabInfos := make([]render.TabInfo, len(a.tabs))
 	for i, tab := range a.tabs {
@@ -723,10 +742,7 @@ func (a *App) renderScreen(cursorBlink bool) {
 	if a.isPrefOpen {
 		a.canvas.RenderPreferencesModal(th, a.prefIndex, getSettingsItems(a.config, a.isSearchOpen), a.savedThemeID)
 	}
-
-	if a.win != nil {
-		a.win.Blit(a.canvas.Pixels, a.currentWidth, a.currentHeight)
-	}
+	return true
 }
 
 func writePTY(p *pty.TerminalPTY, data []byte) {
@@ -890,9 +906,28 @@ func (a *App) Run() error {
 	xEventCh := a.win.Events()
 	var pendingEvent platform.Event
 
+	// the welcome animates on its own frame clock
+	var welcomeTicker *time.Ticker
+	defer func() {
+		if welcomeTicker != nil {
+			welcomeTicker.Stop()
+		}
+	}()
+
 	for {
 		var ev platform.Event
 		var ok bool
+
+		var welcomeCh <-chan time.Time
+		if a.welcome != nil {
+			if welcomeTicker == nil {
+				welcomeTicker = time.NewTicker(time.Second / 60)
+			}
+			welcomeCh = welcomeTicker.C
+		} else if welcomeTicker != nil {
+			welcomeTicker.Stop()
+			welcomeTicker = nil
+		}
 
 		if pendingEvent != nil {
 			ev = pendingEvent
@@ -967,6 +1002,12 @@ func (a *App) Run() error {
 						}
 						a.triggerRedraw()
 					}
+				}
+				continue
+
+			case <-welcomeCh:
+				if a.welcome != nil && a.welcome.Animating() {
+					a.renderWelcome()
 				}
 				continue
 
