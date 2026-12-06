@@ -198,6 +198,7 @@ type Canvas struct {
 	fontEngine       *FontEngine
 	cols             int
 	rows             int
+	arabicRuns       []arabicVisualRun
 	searchHighlights []byte
 
 	TabHitBoxes  []TabHitBox
@@ -502,6 +503,7 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 		}
 	}
 
+	c.arabicRuns = c.arabicRuns[:0]
 	for y := 0; y < c.rows; y++ {
 		cellY := gridStartY + (y * charH)
 
@@ -603,6 +605,16 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 
 			isHoveredURL := (hoveredURL != nil && y == hoveredURL.Row && x >= hoveredURL.StartCol && x <= hoveredURL.EndCol)
 
+			if arabicRune(char) && !c.fontEngine.arabicLoaded {
+				c.fontEngine.arabic = newArabicRenderer()
+				c.fontEngine.arabicLoaded = true
+			}
+			if c.fontEngine.arabic != nil && arabicRune(char) {
+				// Drawn as shaped runs after this row's cells.
+				FillRect(c.Pixels, c.Stride, cellX, cellY, charW, charH, bgPixel)
+				continue
+			}
+
 			if char == ' ' && !isCursor && !cell.Underline && !isHoveredURL && !isSearchMatch {
 				if bg != th.BG {
 					FillRect(c.Pixels, c.Stride, cellX, cellY, charW, charH, bgPixel)
@@ -623,6 +635,170 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 			}
 			if cell.Wide {
 				x++
+			}
+		}
+		if a := c.fontEngine.arabic; a != nil {
+			for x := 0; x < c.cols; {
+				cell := term.GetCellLocked(x, y)
+				if !arabicRune(cell.Char) {
+					x++
+					continue
+				}
+				start := x
+				var rs []rune
+				// rcol maps each rune of rs to its grid column; a cell may carry
+				// an attached zero-width mark (ZWNJ, harakat) after its base rune.
+				var rcol []int
+				hasMarks := false
+				for x < c.cols {
+					cur := term.GetCellLocked(x, y)
+					r := cur.Char
+					if arabicRune(r) || (r >= '0' && r <= '9') {
+						rs = append(rs, r)
+						rcol = append(rcol, x)
+						for _, m := range cur.ExtraRunes() {
+							rs = append(rs, m)
+							rcol = append(rcol, x)
+							hasMarks = true
+						}
+						x++
+						continue
+					}
+					// Include spaces between Arabic words, but not surrounding text.
+					if r == ' ' && x+1 < c.cols && (arabicRune(term.GetCellLocked(x+1, y).Char) || (term.GetCellLocked(x+1, y).Char >= '0' && term.GetCellLocked(x+1, y).Char <= '9')) {
+						rs = append(rs, r)
+						rcol = append(rcol, x)
+						x++
+						continue
+					}
+					break
+				}
+				text := string(rs)
+				arabicSize := c.fontEngine.fontSize
+				arabicBaseline := baseline - a.baselineLift(arabicSize)
+				logicalWidth := (x - start) * charW
+				drawWidth := logicalWidth
+				// Borrow only unstyled empty cells; never cover other text or
+				// a cursor belonging to a different location.
+				moveCursor := false
+				// When the cursor sits on the empty cell right after the run, show
+				// it as a caret at the visual end of the RTL text (its left edge)
+				// instead of leaving a block far away at the logical column.
+				endCaret := false
+				if y == effectiveCurY && curVis && x == renderCurX && x < c.cols && !isMC {
+					cc := term.GetCellLocked(x, y)
+					endCaret = (cc.Char == 0 || cc.Char == ' ') && !cc.Inverse && !cc.Underline &&
+						(cc.BG == 0 || cc.BG == terminal.ColorDefaultBG || cc.BG == th.BG)
+				}
+				if !isMC && x < c.cols {
+					naturalWidth := a.naturalWidth(text, arabicSize)
+					if naturalWidth > logicalWidth {
+						cursorAfter := y == effectiveCurY && curVis && x == renderCurX && !endCaret
+						last := start + (naturalWidth+charW-1)/charW
+						if cursorAfter {
+							last++
+						}
+						safe := last <= c.cols
+						for col := x; safe && col < last; col++ {
+							next := term.GetCellLocked(col, y)
+							if (next.Char != 0 && next.Char != ' ') ||
+								(next.BG != 0 && next.BG != terminal.ColorDefaultBG && next.BG != th.BG) ||
+								next.Inverse || next.Underline || term.IsSelectedLocked(col, y) ||
+								(len(highlights) > 0 && highlights[y*c.cols+col] != 0) ||
+								(y == effectiveCurY && curVis && col == renderCurX && !cursorAfter && !endCaret) {
+								safe = false
+							}
+						}
+						if safe {
+							drawWidth = naturalWidth
+							moveCursor = cursorAfter
+						}
+					}
+				}
+				if endCaret {
+					// Erase the block the generic cell loop drew at the logical column.
+					FillRect(c.Pixels, c.Stride, gridStartX+x*charW, cellY, charW, charH, th.BG.ToPixel())
+				}
+				if moveCursor {
+					// The logical cursor was painted in the first borrowed cell.
+					// Clear it before drawing the wider run and repaint it below.
+					FillRect(c.Pixels, c.Stride, gridStartX+x*charW, cellY, charW, charH, th.BG.ToPixel())
+				}
+				mask := a.shape(text, drawWidth, charH, arabicBaseline, arabicSize)
+				clusterCols := mask.Clusters
+				if hasMarks {
+					// Translate rune indices into column offsets.
+					clusterCols = make([]int, len(mask.Clusters))
+					for i, cl := range mask.Clusters {
+						if cl >= 0 && cl < len(rcol) {
+							clusterCols[i] = rcol[cl] - start
+						} else {
+							clusterCols[i] = -1
+						}
+					}
+				}
+				c.arabicRuns = append(c.arabicRuns, arabicVisualRun{row: y, pixelX: gridStartX + start*charW, start: start, clusters: clusterCols})
+				FillRect(c.Pixels, c.Stride, gridStartX+start*charW, cellY, mask.Width, charH, th.BG.ToPixel())
+				for px, cluster := range mask.Clusters {
+					if cluster < 0 || cluster >= len(rs) {
+						continue
+					}
+					col := rcol[cluster]
+					shapedCell := term.GetCellLocked(col, y)
+					fg, bg := shapedCell.FG, shapedCell.BG
+					if fg == terminal.ColorDefaultFG || fg == 0 {
+						fg = th.FG
+					}
+					if bg == terminal.ColorDefaultBG || bg == 0 {
+						bg = th.BG
+					}
+					if shapedCell.Inverse {
+						fg, bg = bg, fg
+					}
+					if len(highlights) != 0 && highlights[y*c.cols+col] != 0 {
+						bg = terminal.Color(0xe0af68)
+						if highlights[y*c.cols+col] == 2 {
+							bg = terminal.Color(0x9ece6a)
+						}
+						fg = terminal.Color(0x15161e)
+					}
+					if term.IsSelectedLocked(col, y) {
+						fg, bg = th.SelectionFG, th.SelectionBG
+					}
+					if col == renderCurX && y == effectiveCurY && curVis && cursorBlink {
+						fg, bg = bg, th.Cursor
+					}
+					// Repaint the visual column using the attributes of its logical cluster.
+					// The shaped run's background was already drawn cell by cell above.
+					screenX := gridStartX + start*charW + px
+					fgP, bgP := fg.ToPixel(), bg.ToPixel()
+					for py := 0; py < charH; py++ {
+						alpha := int(mask.Alpha[py*mask.Width+px])
+						if shapedCell.Underline && py == baseline+1 {
+							alpha = 255
+						}
+						off := (cellY+py)*c.Stride + screenX*4
+						if off < 0 || off+3 >= len(c.Pixels) {
+							continue
+						}
+						inv := 255 - alpha
+						for channel := 0; channel < 3; channel++ {
+							c.Pixels[off+channel] = byte((int(byte(fgP>>(8*channel)))*alpha + int(byte(bgP>>(8*channel)))*inv) / 255)
+						}
+						c.Pixels[off+3] = 255
+					}
+				}
+				if endCaret && cursorBlink {
+					const caretW = 2
+					caretX := gridStartX + start*charW - caretW
+					if start == 0 {
+						caretX = gridStartX
+					}
+					FillRect(c.Pixels, c.Stride, caretX, cellY, caretW, charH, th.Cursor.ToPixel())
+				}
+				if moveCursor && cursorBlink {
+					FillRect(c.Pixels, c.Stride, gridStartX+start*charW+drawWidth, cellY, charW, charH, th.Cursor.ToPixel())
+				}
 			}
 		}
 	}

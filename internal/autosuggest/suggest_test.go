@@ -199,3 +199,19 @@ func TestTimestampLinesNotSuggested(t *testing.T) {
 		t.Fatalf("expected history suggestion ' hi', got %q", got)
 	}
 }
+
+func TestSuggestExEscapeOnlyForPathsWithSpaces(t *testing.T) {
+	eng := NewEngine()
+	eng.Add("git status")
+	if s, esc := eng.SuggestEx("git "); s != "status" || esc {
+		t.Fatalf("history suggestion: %q esc=%v", s, esc)
+	}
+
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "my folder"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if s, esc := eng.SuggestEx("cd my ", dir); s != "folder/" || !esc {
+		t.Fatalf("path suggestion: %q esc=%v", s, esc)
+	}
+}

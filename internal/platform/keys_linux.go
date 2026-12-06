@@ -977,6 +977,21 @@ func KeysymToRune(keysym xproto.Keysym) (rune, bool) {
 		return 0, false
 	}
 
+	// Legacy X11 Arabic keysyms (0x05xx) are not Unicode code points. Most
+	// letters and marks occupy two ranges with the same offset to U+06xx;
+	// punctuation is separate.
+	switch keysym {
+	case 0x05ac:
+		return '\u060c', true
+	case 0x05bb:
+		return '\u061b', true
+	case 0x05bf:
+		return '\u061f', true
+	}
+	if (keysym >= 0x05c1 && keysym <= 0x05da) || (keysym >= 0x05e0 && keysym <= 0x05f2) {
+		return rune(keysym + 0x60), true
+	}
+
 	if keysym >= 0x0100 && keysym <= 0x10ffff && (keysym < 0xff00 || keysym > 0xffff) {
 		return rune(keysym), true
 	}

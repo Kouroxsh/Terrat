@@ -1,6 +1,7 @@
 package render
 
 import (
+	"bytes"
 	"testing"
 )
 
@@ -81,7 +82,7 @@ func TestArabicScriptDisplayDisabled(t *testing.T) {
 	for _, bold := range []bool{false, true} {
 		replacement := fe.GetGlyph('\ufffd', bold)
 		for _, r := range []rune{'\u0633', '\u067e', '\u06cc', '\ufbfe', '\ufefb'} {
-			if got := fe.GetGlyph(r, bold); got != replacement {
+			if got := fe.GetGlyph(r, bold); got.Width != replacement.Width || !bytes.Equal(got.Alpha, replacement.Alpha) {
 				t.Fatalf("script rune %U must use the replacement glyph", r)
 			}
 		}
