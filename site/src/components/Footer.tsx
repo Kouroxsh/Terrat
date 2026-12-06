@@ -6,7 +6,7 @@ export const Footer: React.FC = () => {
     <footer className="py-10 bg-[#13141c] text-[#565f89] font-mono text-xs hairline-t">
       <div className="max-w-7xl mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4">
         <div className="flex items-center gap-3">
-          <img src="./icon.png" alt="Terrat Logo" className="w-5 h-5 rounded-full border border-[#292e42]" />
+          <img src="./icon.png" alt="Terrat Logo" className="w-5 h-5" />
           <div>
             <span className="text-[#c0caf5] font-semibold">Terrat</span> &mdash; Go terminal emulator for Linux
           </div>
