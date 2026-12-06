@@ -27,49 +27,49 @@
 
 ## Why another terminal?
 
-Because I wanted one I could actually read. Most terminals are either huge C/C++ projects with decades of baggage, or Electron apps that eat half a gigabyte just to show you a prompt.
+I wanted a terminal whose source I could read in an afternoon. Most terminals are either huge C/C++ projects with decades of baggage, or Electron apps that eat half a gigabyte just to show you a prompt.
 
-Terrat is a single Go binary. No CGO, no runtime dependencies, no 400 MB install. It starts fast, stays out of the way, and does the few things a terminal should do — well.
+Terrat is a single Go binary. No CGO, no runtime dependencies, no 400 MB install. It starts quickly and sticks to the handful of things a terminal needs to do.
 
-It won't replace Alacritty or Kitty for everyone. It will open instantly, keep your tabs in order, and fix your typos before you hit Enter.
+It won't replace Alacritty or Kitty for everyone. What it adds is small: tabs that show what they're running, and typo fixes before you hit Enter.
 
 ## What it does
 
-### Tabs that behave
+### Tabs
 
-Every tab is its own PTY with its own shell. The tab shows what it's running — `bash`, `nvim`, `htop` — so you can find things at a glance. Close the last tab and the window goes with it. Drag any edge to resize; the running program gets a `SIGWINCH` and reflows like it should.
+Every tab is its own PTY with its own shell. The tab title shows what's running (`bash`, `nvim`, `htop`), so you can tell them apart. Close the last tab and the window goes with it. Drag any edge to resize; the running program gets a `SIGWINCH` and redraws.
 
-### It reads what you type
+### Typo fixes and suggestions
 
 Type `gti` and Terrat quietly offers `git`. Type `git puch` and it offers `git push`. It checks commands, subcommands, quotes, and separators (`&&`, `||`, `;`, `|`), and it will flag a command that probably wants `sudo` before you run it. File paths are left alone.
 
-`Alt+Enter` applies the fix. `Ctrl+Shift+D` turns the whole thing off if you'd rather make your own mistakes.
+`Alt+Enter` applies the fix. `Ctrl+Shift+D` turns it off.
 
-History and path suggestions come from your own shell history (`~/.bash_history` or `~/.zsh_history`). `Tab` or `Right Arrow` accepts one. Paths with spaces, quotes, and `~` all complete properly.
+History and path suggestions come from your own shell history (`~/.bash_history` or `~/.zsh_history`). `Tab` or `Right Arrow` accepts one. Paths with spaces, quotes, and `~` complete correctly.
 
 ### Search the scrollback
 
 `Ctrl+Shift+F` searches the whole scrollback, not just the visible screen. Matches are highlighted; `Enter` and `Shift+Enter` jump between them.
 
-### Copy, paste, and the clipboard, properly
+### Copy and paste
 
 Double-click a word, triple-click a line, drag to select. `Ctrl+Shift+C` copies, `Ctrl+Shift+V` pastes, `Ctrl+Shift+A` selects everything. Middle-click pastes from the X11 primary selection, like it always has.
 
-Paste is bracketed, so pasted text can't run commands on its own. With sanitizing on, escape sequences and bidirectional override characters are stripped out of pastes — the tricks used for pastejacking and for hiding malicious text in plain sight. The zero-width non-joiner (`U+200C`) is preserved, so Persian text pastes intact.
+Paste is bracketed, so pasted text can't run commands on its own. With sanitizing on, escape sequences and bidirectional override characters are stripped from pastes. These are the tricks used for pastejacking and for hiding malicious text. The zero-width non-joiner (`U+200C`) is preserved, so Persian text pastes intact.
 
-Big copies work too: copying or pasting around a megabyte goes through the X11 INCR protocol instead of silently truncating.
+Large copies and pastes (around a megabyte) go through the X11 INCR protocol instead of being cut off.
 
-### Text that lines up
+### Character width
 
-CJK characters and emoji take two cells. Combining marks and the ZWNJ take zero. Your prompt doesn't drift sideways after an emoji, and `vim` doesn't lose track of where the cursor is.
+CJK characters and emoji take two cells. Combining marks and the ZWNJ take zero. The prompt doesn't shift after an emoji, and `vim` keeps the cursor where it should be.
 
 ### Themes
 
-`Ctrl+,` or `Ctrl+Shift+P` opens Preferences: Tokyo Night, Catppuccin Mocha, Minecraft (with blocky titlebar buttons, obviously), Tokyo Day, and Solarized Light — listed as "Solarized". Auto follows your desktop theme when it can tell what that is.
+`Ctrl+,` or `Ctrl+Shift+P` opens Preferences: Tokyo Night, Catppuccin Mocha, Minecraft (with blocky titlebar buttons), Tokyo Day, and Solarized Light — listed as "Solarized". Auto follows your desktop theme when it can tell what that is.
 
-### Mouse and keyboard, the boring parts that have to work
+### Mouse and keyboard
 
-The scrollbar drags, and clicking the track jumps where you click. Dead keys and AltGr work on international layouts — on us-intl, `´` + `e` gives `é` and `AltGr` + `5` gives `€`. Font size is `Ctrl+=` / `Ctrl+-`, reset with `Ctrl+0`, or hold `Ctrl` and scroll. `Shift+PageUp` / `Shift+PageDown` scroll the viewport.
+The scrollbar drags, and clicking the track jumps where you click. Dead keys and AltGr work on international layouts. On us-intl, `´` + `e` gives `é` and `AltGr` + `5` gives `€`. Font size is `Ctrl+=` / `Ctrl+-`, reset with `Ctrl+0`, or hold `Ctrl` and scroll. `Shift+PageUp` / `Shift+PageDown` scroll the viewport.
 
 ---
 
