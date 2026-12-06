@@ -37,20 +37,27 @@ type App struct {
 
 	tabs         []*Tab
 	activeTabIdx int
+	paneByID     map[int]*Pane
+	paneTab      map[*Pane]*Tab
+	// rects and gaps are the layout of the active tab.
+	rects map[*Pane]Rect
+	gaps  []Rect
 
 	activeTermPtr atomic.Pointer[terminal.Terminal]
+	nextPaneID    int
 	nextTabID     int
 	customCmd     []string
 
 	currentTitle  string
 	currentWidth  uint16
 	currentHeight uint16
-	currentCols   int
-	currentRows   int
 	charW         int
 	charH         int
-	gridStartX    int
-	gridStartY    int
+	// gridStartX/Y and paneCols/Rows describe the focused pane's grid.
+	gridStartX int
+	gridStartY int
+	paneCols   int
+	paneRows   int
 
 	redrawCh         chan struct{}
 	tabExitNotifyCh  chan int
@@ -68,8 +75,9 @@ type App struct {
 
 	hoveredURL *render.URLRange
 
-	pasteWarning      string
-	pasteWarningUntil time.Time
+	// hudNotice is shown in the header instead of the size for a few seconds.
+	hudNotice      string
+	hudNoticeUntil time.Time
 
 	isSelecting         bool
 	isDraggingScrollbar bool
@@ -135,13 +143,14 @@ func NewApp(cfg *config.Config, initialTitle string, customCmd []string) (*App, 
 		fontEngine:       fontEngine,
 		activeTheme:      activeTheme,
 		systemIsDark:     systemIsDark,
+		paneByID:         make(map[int]*Pane),
+		paneTab:          make(map[*Pane]*Tab),
+		nextPaneID:       1,
 		nextTabID:        1,
 		customCmd:        customCmd,
 		currentTitle:     initialTitle,
 		currentWidth:     initWidth,
 		currentHeight:    initHeight,
-		currentCols:      canvas.Cols(),
-		currentRows:      canvas.Rows(),
 		charW:            fontEngine.CharWidth(),
 		charH:            fontEngine.CharHeight(),
 		gridStartX:       render.PaddingLeft,
@@ -156,13 +165,10 @@ func NewApp(cfg *config.Config, initialTitle string, customCmd []string) (*App, 
 		cancel:           cancel,
 	}
 
-	initTab, err := app.createTab(canvas.Cols(), canvas.Rows(), initWidth, initHeight, customCmd...)
-	if err != nil {
+	if err := app.openTab("", customCmd...); err != nil {
 		app.Close()
 		return nil, fmt.Errorf("starting shell PTY: %w", err)
 	}
-	app.tabs = append(app.tabs, initTab)
-	app.activeTermPtr.Store(initTab.Term)
 
 	win.AppCursorFunc = app.isAppCursor
 	win.AltScreenFunc = app.isAltScreen
@@ -188,14 +194,23 @@ func (a *App) reportTabError(err error) {
 	fmt.Fprintf(os.Stderr, "terrat: failed to create tab: %v\n", err)
 }
 
-func (a *App) createTab(cols, rows int, width, height uint16, cmd ...string) (*Tab, error) {
-	tab, err := createTab(
+func (a *App) contentRect() Rect {
+	x, y, w, h := a.canvas.ContentRect()
+	return Rect{x, y, w, h}
+}
+
+// createPane starts a shell (or cmd) in a new pane of the given pixel size and
+// registers it. The caller puts it in a tab.
+func (a *App) createPane(r Rect, dir string, cmd ...string) (*Pane, error) {
+	cols, rows := cellsOf(r, a.charW, a.charH)
+	p, err := createPane(
 		a.ctx,
-		a.nextTabID,
+		a.nextPaneID,
+		dir,
 		cols,
 		rows,
-		width,
-		height,
+		uint16(r.W),
+		uint16(r.H),
 		a.activeTheme,
 		a.tabExitNotifyCh,
 		a.ptyDataNotifyCh,
@@ -205,8 +220,130 @@ func (a *App) createTab(cols, rows int, width, height uint16, cmd ...string) (*T
 	if err != nil {
 		return nil, err
 	}
+	a.nextPaneID++
+	a.paneByID[p.ID] = p
+	return p, nil
+}
+
+// openTab opens a new tab with one pane and switches to it.
+func (a *App) openTab(dir string, cmd ...string) error {
+	p, err := a.createPane(a.contentRect(), dir, cmd...)
+	if err != nil {
+		return err
+	}
+	t := newTab(a.nextTabID, p)
 	a.nextTabID++
-	return tab, nil
+	a.paneTab[p] = t
+	a.tabs = append(a.tabs, t)
+	a.switchTab(len(a.tabs) - 1)
+	return nil
+}
+
+func (a *App) activeTab() *Tab {
+	if a.activeTabIdx < 0 || a.activeTabIdx >= len(a.tabs) {
+		return nil
+	}
+	return a.tabs[a.activeTabIdx]
+}
+
+func (a *App) activePane() *Pane {
+	if t := a.activeTab(); t != nil {
+		return t.focused
+	}
+	return nil
+}
+
+// activeRect is the focused pane's grid in pixels.
+func (a *App) activeRect() Rect {
+	return Rect{a.gridStartX, a.gridStartY, a.paneCols * a.charW, a.paneRows * a.charH}
+}
+
+// relayout lays out every tab for the current window and font size, and
+// resizes each pane whose cell size changed.
+func (a *App) relayout() {
+	area := a.contentRect()
+	for _, t := range a.tabs {
+		rects, gaps := layout(t.root, area, a.charW, a.charH)
+		for p, r := range rects {
+			cols, rows := cellsOf(r, a.charW, a.charH)
+			if cols != p.cols || rows != p.rows {
+				p.Term.Resize(cols, rows)
+				_ = p.PTY.Resize(uint16(cols), uint16(rows), uint16(r.W), uint16(r.H))
+				p.cols, p.rows = cols, rows
+			}
+		}
+		if t == a.activeTab() {
+			a.rects, a.gaps = rects, gaps
+		}
+	}
+	a.syncActiveGeometry()
+}
+
+func (a *App) syncActiveGeometry() {
+	p := a.activePane()
+	if p == nil {
+		return
+	}
+	r, ok := a.rects[p]
+	if !ok {
+		return
+	}
+	a.gridStartX, a.gridStartY = r.X, r.Y
+	a.paneCols, a.paneRows = cellsOf(r, a.charW, a.charH)
+}
+
+// paneView is where the renderer draws p. A lone pane keeps the classic
+// full-window look; split panes get their scrollbar beside their own grid.
+func (a *App) paneView(p *Pane, focused bool) render.PaneView {
+	if len(a.rects) <= 1 {
+		v := a.canvas.FullPaneView()
+		v.Focused = focused
+		return v
+	}
+	r := a.rects[p]
+	v := render.PaneView{X: r.X, Y: r.Y, W: r.W, H: r.H, Focused: focused, TrackY: r.Y, TrackH: r.H}
+	area := a.contentRect()
+	if r.X+r.W >= area.X+area.W {
+		v.ScrollX = int(a.currentWidth) - 7
+	} else {
+		v.ScrollX = r.X + r.W + 1
+	}
+	return v
+}
+
+// paneHitAt returns the pane under a point, counting the strip to the right
+// of each grid where its scrollbar is drawn.
+func (a *App) paneHitAt(x, y int) *Pane {
+	area := a.contentRect()
+	for p, r := range a.rects {
+		w := r.W + paneGap/2
+		if r.X+r.W >= area.X+area.W {
+			w = r.W + render.PaddingRight
+		}
+		if (Rect{r.X, r.Y, w, r.H}).contains(x, y) {
+			return p
+		}
+	}
+	return nil
+}
+
+// overScrollbar reports whether a point is on the focused pane's scrollbar.
+func (a *App) overScrollbar(x, y int) bool {
+	if len(a.rects) <= 1 {
+		return x >= int(a.currentWidth)-16 && y >= render.HeaderHeight
+	}
+	p := a.activePane()
+	if p == nil {
+		return false
+	}
+	v := a.paneView(p, true)
+	return x >= v.ScrollX-3 && x < v.ScrollX+8 && y >= v.TrackY && y < v.TrackY+v.TrackH
+}
+
+func (a *App) showNotice(msg string) {
+	a.hudNotice = msg
+	a.hudNoticeUntil = time.Now().Add(4 * time.Second)
+	a.triggerRedraw()
 }
 
 func (a *App) triggerRedraw() {
@@ -229,41 +366,136 @@ func (a *App) switchTab(idx int) {
 	if idx < 0 || idx >= len(a.tabs) {
 		return
 	}
+	a.activeTabIdx = idx
+	t := a.tabs[idx]
+	t.HasBell = false
+	a.rects, a.gaps = layout(t.root, a.contentRect(), a.charW, a.charH)
+	a.focusPane(t.focused)
+}
+
+// focusPane gives p the keyboard focus. Selection, typed-input tracking and
+// search state belong to the focused pane, so they are reset.
+func (a *App) focusPane(p *Pane) {
+	t := a.paneTab[p]
+	if t == nil {
+		return
+	}
+	t.focused = p
 	a.isSelecting = false
 	a.isDraggingScrollbar = false
 	a.dragScrollDelta = 0
-	a.activeTabIdx = idx
-	a.activeTermPtr.Store(a.tabs[idx].Term)
-	a.tabs[a.activeTabIdx].HasBell = false
-	title := a.tabs[a.activeTabIdx].Title
+	a.hoveredURL = nil
+	a.activeTermPtr.Store(p.Term)
+	a.syncActiveGeometry()
+	title := p.Title
 	if title == "" {
 		title = "bash"
 	}
 	a.currentTitle = title
-	a.win.SetTitle(AppName + " - " + title)
+	if a.win != nil {
+		a.win.SetTitle(AppName + " - " + title)
+	}
 	a.currentInputBuffer = ""
 	a.activeDiag = nil
 	a.updateGhostText()
 	a.updateDiagnostics()
+	if a.isSearchOpen {
+		a.updateSearchMatches()
+	}
 	a.triggerRedraw()
 }
 
+func (a *App) moveFocus(dir FocusDir) {
+	p := a.activePane()
+	if p == nil {
+		return
+	}
+	if n := neighbour(a.rects, p, dir); n != nil {
+		a.focusPane(n)
+	}
+}
+
+// splitFocused opens a new pane beside the focused one, in the same
+// working directory.
+func (a *App) splitFocused(dir SplitDir) {
+	t := a.activeTab()
+	if t == nil || t.focused == nil {
+		return
+	}
+	cur := t.focused
+	r, ok := a.rects[cur]
+	if !ok {
+		return
+	}
+	if !canSplit(r, dir, a.charW, a.charH) {
+		a.showNotice("Not enough room to split")
+		return
+	}
+	// Lay out the split on its own to start the new shell at its final size.
+	left, right := &Pane{}, &Pane{}
+	trial, _ := layout(&node{dir: dir, first: &node{pane: left}, second: &node{pane: right}}, r, a.charW, a.charH)
+	np, err := a.createPane(trial[right], cur.PTY.GetCwd())
+	if err != nil {
+		a.reportTabError(err)
+		return
+	}
+	a.paneTab[np] = t
+	t.split(dir, np)
+	a.relayout()
+	a.focusPane(np)
+}
+
+// closePane closes p and takes it out of its tab. A tab left without panes
+// is closed; closing the last tab exits with p's exit code.
+func (a *App) closePane(p *Pane) {
+	t := a.paneTab[p]
+	if t == nil {
+		return
+	}
+	p.Close()
+	delete(a.paneByID, p.ID)
+	delete(a.paneTab, p)
+	if empty := t.remove(p); empty {
+		if idx := a.tabIndexByID(t.ID); idx >= 0 {
+			a.removeTab(idx, p.ExitCode())
+		}
+		return
+	}
+	a.relayout()
+	if t == a.activeTab() {
+		a.focusPane(t.focused)
+	} else {
+		a.triggerRedraw()
+	}
+}
+
+// closeTab closes every pane of the tab at idx.
 func (a *App) closeTab(idx int) {
 	if idx < 0 || idx >= len(a.tabs) {
 		return
 	}
-	closingTab := a.tabs[idx]
-	closingTab.Close()
+	t := a.tabs[idx]
+	code := -1
+	for _, p := range t.panes() {
+		p.Close()
+		delete(a.paneByID, p.ID)
+		delete(a.paneTab, p)
+		if p == t.focused {
+			code = p.ExitCode()
+		}
+	}
+	a.removeTab(idx, code)
+}
 
+func (a *App) removeTab(idx int, exitCode int) {
 	copy(a.tabs[idx:], a.tabs[idx+1:])
 	a.tabs[len(a.tabs)-1] = nil
 	a.tabs = a.tabs[:len(a.tabs)-1]
 	if len(a.tabs) == 0 {
-		code := closingTab.ExitCode()
-		if code < 0 {
-			code = 0
+		if exitCode < 0 {
+			exitCode = 0
 		}
-		a.exitCode = code
+		a.exitCode = exitCode
 		a.Close()
 	}
 
@@ -298,16 +530,7 @@ func (a *App) applyZoom(action platform.ActionType) {
 	a.charH = a.fontEngine.CharHeight()
 
 	a.canvas.Resize(int(a.currentWidth), int(a.currentHeight))
-	newCols := a.canvas.Cols()
-	newRows := a.canvas.Rows()
-
-	for _, t := range a.tabs {
-		t.Term.Resize(newCols, newRows)
-		_ = t.PTY.Resize(uint16(newCols), uint16(newRows), a.currentWidth, a.currentHeight)
-	}
-
-	a.currentCols = newCols
-	a.currentRows = newRows
+	a.relayout()
 
 	a.config.FontSize = a.fontEngine.FontSize()
 	_ = config.Save(a.config)
@@ -353,11 +576,11 @@ func visibleGhostText(input, suggestion string) string {
 
 func (a *App) updateGhostText() {
 	a.ghostEscapesSpace = false
-	if a.activeTabIdx >= len(a.tabs) {
+	curTab := a.activePane()
+	if curTab == nil {
 		a.activeGhostText = ""
 		return
 	}
-	curTab := a.tabs[a.activeTabIdx]
 	if !a.config.GhostText || curTab.Term.IsAlt() || a.isSearchOpen || a.isPrefOpen {
 		a.activeGhostText = ""
 		return
@@ -377,11 +600,11 @@ func (a *App) updateGhostText() {
 }
 
 func (a *App) updateDiagnostics() {
-	if a.activeTabIdx >= len(a.tabs) {
+	curTab := a.activePane()
+	if curTab == nil {
 		a.activeDiag = nil
 		return
 	}
-	curTab := a.tabs[a.activeTabIdx]
 	if !a.config.Diagnostics || curTab.Term.IsAlt() || a.isSearchOpen || a.isPrefOpen {
 		a.activeDiag = nil
 		return
@@ -405,11 +628,12 @@ func (a *App) updateDiagnostics() {
 }
 
 func (a *App) updateSearchMatches() {
-	if a.activeTabIdx >= len(a.tabs) {
+	p := a.activePane()
+	if p == nil {
 		a.searchMatches = nil
 		return
 	}
-	a.searchMatches = findSearchMatches(a.tabs[a.activeTabIdx].Term, a.searchQuery)
+	a.searchMatches = findSearchMatches(p.Term, a.searchQuery)
 	a.activeSearchIdx = 0
 }
 
@@ -417,10 +641,11 @@ func (a *App) scrollToActiveMatch() {
 	if len(a.searchMatches) == 0 || a.activeSearchIdx < 0 || a.activeSearchIdx >= len(a.searchMatches) {
 		return
 	}
-	if a.activeTabIdx >= len(a.tabs) {
+	p := a.activePane()
+	if p == nil {
 		return
 	}
-	term := a.tabs[a.activeTabIdx].Term
+	term := p.Term
 	if term.IsAlt() {
 		return
 	}
@@ -439,47 +664,69 @@ func (a *App) scrollToActiveMatch() {
 }
 
 func (a *App) renderScreen(cursorBlink bool) {
-	if len(a.tabs) == 0 || a.activeTabIdx >= len(a.tabs) {
+	t := a.activeTab()
+	if t == nil || t.focused == nil {
 		return
 	}
 	tabInfos := make([]render.TabInfo, len(a.tabs))
-	for i, t := range a.tabs {
+	for i, tab := range a.tabs {
 		tabInfos[i] = render.TabInfo{
-			ID:      t.ID,
-			Title:   t.Title,
+			ID:      tab.ID,
+			Title:   tab.Title(),
 			Active:  i == a.activeTabIdx,
-			HasBell: t.HasBell,
+			HasBell: tab.HasBell,
 		}
 	}
 
-	activeTerm := a.tabs[a.activeTabIdx].Term
-	hud := fmt.Sprintf("%dx%d", a.canvas.Cols(), a.canvas.Rows())
+	focused := t.focused
+	activeTerm := focused.Term
+	th := activeTerm.Theme()
+	hud := fmt.Sprintf("%dx%d", a.paneCols, a.paneRows)
 
-	if a.pasteWarning != "" {
-		if time.Now().Before(a.pasteWarningUntil) {
-			hud = a.pasteWarning
+	if a.hudNotice != "" {
+		if time.Now().Before(a.hudNoticeUntil) {
+			hud = a.hudNotice
 			if len([]rune(hud)) > 60 {
 				hud = string([]rune(hud)[:57]) + "..."
 			}
 		} else {
-			a.pasteWarning = ""
+			a.hudNotice = ""
 		}
 	}
-	a.canvas.Render(activeTerm, cursorBlink, hud, tabInfos, a.searchMatches, a.activeSearchIdx, a.hoveredURL, a.activeGhostText, a.activeDiag)
+
+	a.canvas.RenderChrome(th, hud, tabInfos)
+	panes := t.panes()
+	for _, p := range panes {
+		if p != focused {
+			a.canvas.RenderPane(p.Term, a.paneView(p, false), cursorBlink, nil, 0, nil, "", nil)
+		}
+	}
+	focusedView := a.paneView(focused, true)
+	if len(panes) > 1 {
+		gaps := make([]render.PaneView, len(a.gaps))
+		for i, g := range a.gaps {
+			gaps[i] = render.PaneView{X: g.X, Y: g.Y, W: g.W, H: g.H}
+		}
+		a.canvas.RenderDividers(th, gaps, focusedView)
+	}
+	a.canvas.RenderPane(activeTerm, focusedView, cursorBlink, a.searchMatches, a.activeSearchIdx, a.hoveredURL, a.activeGhostText, a.activeDiag)
+	a.canvas.RenderBorder(th)
 
 	if a.isSearchOpen {
 		matchCount := 0
 		if len(a.searchMatches) > 0 {
 			matchCount = a.activeSearchIdx + 1
 		}
-		a.canvas.RenderSearchBar(activeTerm.Theme(), a.searchQuery, matchCount, len(a.searchMatches))
+		a.canvas.RenderSearchBar(th, a.searchQuery, matchCount, len(a.searchMatches))
 	}
 
 	if a.isPrefOpen {
-		a.canvas.RenderPreferencesModal(activeTerm.Theme(), a.prefIndex, getSettingsItems(a.config, a.isSearchOpen), a.savedThemeID)
+		a.canvas.RenderPreferencesModal(th, a.prefIndex, getSettingsItems(a.config, a.isSearchOpen), a.savedThemeID)
 	}
 
-	a.win.Blit(a.canvas.Pixels, a.currentWidth, a.currentHeight)
+	if a.win != nil {
+		a.win.Blit(a.canvas.Pixels, a.currentWidth, a.currentHeight)
+	}
 }
 
 func writePTY(p *pty.TerminalPTY, data []byte) {
@@ -489,7 +736,8 @@ func writePTY(p *pty.TerminalPTY, data []byte) {
 }
 
 func (a *App) doWritePastedText(text string) {
-	if len(a.tabs) == 0 || a.activeTabIdx >= len(a.tabs) {
+	p := a.activePane()
+	if p == nil {
 		return
 	}
 
@@ -497,8 +745,8 @@ func (a *App) doWritePastedText(text string) {
 	text = strings.ReplaceAll(text, "\x1b[201~", "")
 	text = strings.ReplaceAll(text, "\u009b200~", "")
 	text = strings.ReplaceAll(text, "\u009b201~", "")
-	activeTerm := a.tabs[a.activeTabIdx].Term
-	activePTY := a.tabs[a.activeTabIdx].PTY
+	activeTerm := p.Term
+	activePTY := p.PTY
 	var toSend []byte
 	if a.config.BracketedPaste && activeTerm.BracketedPaste() {
 		toSend = []byte("\x1b[200~" + text + "\x1b[201~")
@@ -511,7 +759,8 @@ func (a *App) doWritePastedText(text string) {
 }
 
 func (a *App) handlePastedData(pastedBytes []byte) {
-	if len(pastedBytes) == 0 || len(a.tabs) == 0 || a.activeTabIdx >= len(a.tabs) {
+	p := a.activePane()
+	if len(pastedBytes) == 0 || p == nil {
 		return
 	}
 	raw := string(pastedBytes)
@@ -522,8 +771,8 @@ func (a *App) handlePastedData(pastedBytes []byte) {
 		text = res.Sanitized
 
 		if len(res.Warnings) > 0 {
-			a.pasteWarning = strings.Join(res.Warnings, "; ")
-			a.pasteWarningUntil = time.Now().Add(4 * time.Second)
+			a.hudNotice = strings.Join(res.Warnings, "; ")
+			a.hudNoticeUntil = time.Now().Add(4 * time.Second)
 		}
 	} else {
 		text = raw
@@ -533,8 +782,8 @@ func (a *App) handlePastedData(pastedBytes []byte) {
 		return
 	}
 
-	activeTerm := a.tabs[a.activeTabIdx].Term
-	activePTY := a.tabs[a.activeTabIdx].PTY
+	activeTerm := p.Term
+	activePTY := p.PTY
 	if !activePTY.IsForegroundShell() || a.isPasswordPrompt(activeTerm) || strings.Contains(text, "\n") {
 		a.currentInputBuffer = ""
 	} else {
@@ -547,21 +796,23 @@ func (a *App) handlePastedData(pastedBytes []byte) {
 }
 
 func (a *App) updateScrollbar(eventY int) {
-	if a.activeTabIdx >= len(a.tabs) {
+	p := a.activePane()
+	if p == nil {
 		return
 	}
-	activeTerm := a.tabs[a.activeTabIdx].Term
+	activeTerm := p.Term
 	maxScroll := activeTerm.ScrollbackLen()
 	if maxScroll <= 0 {
 		return
 	}
-	trackY := render.HeaderHeight + 4
-	trackH := int(a.currentHeight) - render.HeaderHeight - 8
+	v := a.paneView(p, true)
+	trackY := v.TrackY
+	trackH := v.TrackH
 	if trackH <= 24 {
 		return
 	}
-	totalLines := maxScroll + a.canvas.Rows()
-	thumbH := (a.canvas.Rows() * trackH) / totalLines
+	totalLines := maxScroll + a.paneRows
+	thumbH := (a.paneRows * trackH) / totalLines
 	if thumbH < 20 {
 		thumbH = 20
 	}
@@ -594,14 +845,18 @@ func (a *App) Close() {
 		if a.cancel != nil {
 			a.cancel()
 		}
+		var panes []*Pane
 		for _, t := range a.tabs {
-			t.Close()
+			panes = append(panes, t.panes()...)
+		}
+		for _, p := range panes {
+			p.Close()
 		}
 
 		done := make(chan struct{})
 		go func() {
-			for _, t := range a.tabs {
-				<-t.Done()
+			for _, p := range panes {
+				<-p.Done()
 			}
 			close(done)
 		}()
@@ -659,43 +914,37 @@ func (a *App) Run() error {
 			case <-a.ctx.Done():
 				return nil
 
-			case tabID := <-a.tabExitNotifyCh:
-				for i, t := range a.tabs {
-					if t.ID == tabID {
-						a.closeTab(i)
-						break
-					}
+			case paneID := <-a.tabExitNotifyCh:
+				if p := a.paneByID[paneID]; p != nil {
+					a.closePane(p)
 				}
 				continue
 
-			case tabID := <-a.ptyDataNotifyCh:
-				activeUpdated := a.activeTabIdx < len(a.tabs) && a.tabs[a.activeTabIdx].ID == tabID
-				redrawNeeded := activeUpdated
-				if !activeUpdated {
-					for i := range a.tabs {
-						if a.tabs[i].ID == tabID {
-							redrawNeeded = !a.tabs[i].HasBell
-							a.tabs[i].HasBell = true
-							break
+			case paneID := <-a.ptyDataNotifyCh:
+				activeUpdated := false
+				redrawNeeded := false
+				note := func(id int) {
+					p := a.paneByID[id]
+					if p == nil {
+						return
+					}
+					t := a.paneTab[p]
+					if t == a.activeTab() {
+						redrawNeeded = true
+						if p == t.focused {
+							activeUpdated = true
 						}
+					} else if t != nil && !t.HasBell {
+						t.HasBell = true
+						redrawNeeded = true
 					}
 				}
+				note(paneID)
 				draining := true
 				for drained := 0; draining && drained < cap(a.ptyDataNotifyCh); drained++ {
 					select {
 					case nextID := <-a.ptyDataNotifyCh:
-						if a.activeTabIdx < len(a.tabs) && a.tabs[a.activeTabIdx].ID == nextID {
-							activeUpdated = true
-							redrawNeeded = true
-						} else {
-							for i := range a.tabs {
-								if a.tabs[i].ID == nextID {
-									redrawNeeded = redrawNeeded || !a.tabs[i].HasBell
-									a.tabs[i].HasBell = true
-									break
-								}
-							}
-						}
+						note(nextID)
 					default:
 						draining = false
 					}
@@ -709,15 +958,14 @@ func (a *App) Run() error {
 				continue
 
 			case tm := <-a.tabTitleNotifyCh:
-				for i := range a.tabs {
-					if a.tabs[i].ID == tm.tabID {
-						a.tabs[i].Title = tm.title
-						if i == a.activeTabIdx {
+				if p := a.paneByID[tm.paneID]; p != nil {
+					p.Title = tm.title
+					if t := a.paneTab[p]; t != nil && t.focused == p {
+						if t == a.activeTab() {
 							a.currentTitle = tm.title
 							a.win.SetTitle(AppName + " - " + tm.title)
-							a.triggerRedraw()
 						}
-						break
+						a.triggerRedraw()
 					}
 				}
 				continue
@@ -733,13 +981,13 @@ func (a *App) Run() error {
 				continue
 
 			case <-autoScrollCh:
-				if a.isSelecting && a.dragScrollDelta != 0 && a.activeTabIdx < len(a.tabs) {
-					activeTerm := a.tabs[a.activeTabIdx].Term
+				if p := a.activePane(); a.isSelecting && a.dragScrollDelta != 0 && p != nil {
+					activeTerm := p.Term
 					activeTerm.ScrollKeepSelection(a.dragScrollDelta)
 					if a.dragScrollDelta > 0 {
 						activeTerm.UpdateSelection(a.lastDragCol, 0)
 					} else {
-						activeTerm.UpdateSelection(a.lastDragCol, a.canvas.Rows()-1)
+						activeTerm.UpdateSelection(a.lastDragCol, a.paneRows-1)
 					}
 					a.triggerRedraw()
 				}

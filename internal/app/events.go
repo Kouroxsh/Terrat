@@ -15,33 +15,38 @@ import (
 )
 
 func (a *App) toCellCoords(pixelX, pixelY int) (int, int) {
-	cx := (pixelX - a.gridStartX) / a.charW
-	cy := (pixelY - a.gridStartY) / a.charH
-	if cx < 0 {
+	return a.toCellCoordsIn(a.activeRect(), pixelX, pixelY)
+}
+
+// toCellCoordsIn maps a window pixel to a cell of the grid at r, clamped to it.
+func (a *App) toCellCoordsIn(r Rect, pixelX, pixelY int) (int, int) {
+	cols, rows := cellsOf(r, a.charW, a.charH)
+	cx := (pixelX - r.X) / a.charW
+	cy := (pixelY - r.Y) / a.charH
+	if pixelX < r.X {
 		cx = 0
 	}
-	if cx >= a.canvas.Cols() {
-		cx = a.canvas.Cols() - 1
-	}
-	if cy < 0 {
+	if pixelY < r.Y {
 		cy = 0
 	}
-	if cy >= a.canvas.Rows() {
-		cy = a.canvas.Rows() - 1
-	}
-	return cx, cy
+	return min(cx, cols-1), min(cy, rows-1)
 }
 
 func (a *App) sendMouseEvent(btn int, press bool, pixelX, pixelY int, state uint16) bool {
-	if a.activeTabIdx < 0 || a.activeTabIdx >= len(a.tabs) {
+	p := a.activePane()
+	if p == nil {
 		return false
 	}
-	curTerm := a.tabs[a.activeTabIdx].Term
-	curPTY := a.tabs[a.activeTabIdx].PTY
+	return a.sendMouseEventTo(p, a.activeRect(), btn, press, pixelX, pixelY, state)
+}
+
+func (a *App) sendMouseEventTo(p *Pane, r Rect, btn int, press bool, pixelX, pixelY int, state uint16) bool {
+	curTerm := p.Term
+	curPTY := p.PTY
 	if !curTerm.MouseTracking() {
 		return false
 	}
-	cx, cy := a.toCellCoords(pixelX, pixelY)
+	cx, cy := a.toCellCoordsIn(r, pixelX, pixelY)
 	col := cx + 1
 	row := cy + 1
 
@@ -123,8 +128,8 @@ func (a *App) executeSettingsAction(item render.PrefOption, isSecondaryAction bo
 		a.savedThemeID = a.config.Theme
 		_ = config.Save(a.config)
 		a.activeTheme = terminal.ResolveTheme(a.savedThemeID, a.systemIsDark)
-		for _, t := range a.tabs {
-			t.Term.SetTheme(a.activeTheme)
+		for _, p := range a.paneByID {
+			p.Term.SetTheme(a.activeTheme)
 		}
 	case "font_size":
 		if isSecondaryAction {
@@ -160,11 +165,11 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 	if _, isClose := ev.(platform.CloseRequestEvent); isClose {
 		return true
 	}
-	if a.activeTabIdx < 0 || a.activeTabIdx >= len(a.tabs) {
+	if a.activePane() == nil {
 		return false
 	}
-	activeTerm := a.tabs[a.activeTabIdx].Term
-	activePTY := a.tabs[a.activeTabIdx].PTY
+	activeTerm := a.activePane().Term
+	activePTY := a.activePane().PTY
 
 	switch e := ev.(type) {
 	case platform.MotionNotifyEvent:
@@ -198,7 +203,7 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 		if (e.State&platform.ButtonMask1) != 0 && a.isSelecting {
 			rawY := int(e.EventY)
 			rawX := int(e.EventX)
-			gridEndY := a.gridStartY + (a.canvas.Rows() * a.charH)
+			gridEndY := a.gridStartY + (a.paneRows * a.charH)
 			cx, cy := a.toCellCoords(rawX, rawY)
 			cx = a.canvas.LogicalColumnAt(rawX, cy, cx)
 			a.lastDragCol = cx
@@ -218,7 +223,7 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 				}
 				a.dragScrollDelta = -dist
 				activeTerm.ScrollKeepSelection(a.dragScrollDelta)
-				activeTerm.UpdateSelection(cx, a.canvas.Rows()-1)
+				activeTerm.UpdateSelection(cx, a.paneRows-1)
 			} else {
 				a.dragScrollDelta = 0
 				activeTerm.UpdateSelection(cx, cy)
@@ -226,7 +231,7 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 			a.triggerRedraw()
 		} else {
 			isCtrl := (e.State & platform.ModCtrl) != 0
-			if isCtrl && int(e.EventY) >= render.HeaderHeight {
+			if isCtrl && a.activeRect().contains(int(e.EventX), int(e.EventY)) {
 				cx, cy := a.toCellCoords(int(e.EventX), int(e.EventY))
 
 				rowStr := activeTerm.GetViewportRowString(cy)
@@ -286,7 +291,7 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 				case platform.ResizeLeft:
 					a.win.SetCursorType(platform.CursorResizeLeft)
 				default:
-					if int(e.EventX) >= int(a.currentWidth)-16 && int(e.EventY) >= render.HeaderHeight && activeTerm.ScrollbackLen() > 0 {
+					if a.overScrollbar(int(e.EventX), int(e.EventY)) && activeTerm.ScrollbackLen() > 0 {
 						a.win.SetCursorType(platform.CursorDefault)
 					} else if int(e.EventY) < render.HeaderHeight {
 						mx := int(e.EventX)
@@ -367,7 +372,15 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 				return false
 			}
 
-			if int(e.EventX) >= int(a.currentWidth)-16 && int(e.EventY) >= render.HeaderHeight {
+			if int(e.EventY) >= render.HeaderHeight {
+				if p := a.paneHitAt(int(e.EventX), int(e.EventY)); p != nil && p != a.activePane() {
+					a.focusPane(p)
+					a.renderScreen(true)
+					activeTerm, activePTY = p.Term, p.PTY
+				}
+			}
+
+			if a.overScrollbar(int(e.EventX), int(e.EventY)) {
 				if activeTerm.ScrollbackLen() > 0 {
 					a.isSelecting = false
 					a.dragScrollDelta = 0
@@ -401,12 +414,8 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 				}
 
 				if a.canvas.NewTabHitBox[1] > 0 && int(e.EventX) >= a.canvas.NewTabHitBox[0] && int(e.EventX) <= a.canvas.NewTabHitBox[1] {
-					newTab, err := a.createTab(a.canvas.Cols(), a.canvas.Rows(), a.currentWidth, a.currentHeight)
-					if err != nil {
+					if err := a.openTab(""); err != nil {
 						a.reportTabError(err)
-					} else {
-						a.tabs = append(a.tabs, newTab)
-						a.switchTab(len(a.tabs) - 1)
 					}
 					return false
 				}
@@ -514,6 +523,10 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 				}
 				return false
 			}
+			if p := a.paneHitAt(int(e.EventX), int(e.EventY)); p != nil && p != a.activePane() {
+				a.focusPane(p)
+				activeTerm = p.Term
+			}
 			if activeTerm.MouseTracking() && (e.State&platform.ModShift) == 0 {
 				if a.sendMouseEvent(1, true, int(e.EventX), int(e.EventY), e.State) {
 					return false
@@ -521,6 +534,10 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 			}
 			a.win.PastePrimary()
 		case 3:
+			if p := a.paneHitAt(int(e.EventX), int(e.EventY)); p != nil && p != a.activePane() {
+				a.focusPane(p)
+				activeTerm = p.Term
+			}
 			if activeTerm.MouseTracking() && (e.State&platform.ModShift) == 0 {
 				if a.sendMouseEvent(2, true, int(e.EventX), int(e.EventY), e.State) {
 					return false
@@ -552,15 +569,19 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 				a.applyZoom(platform.ActionZoomIn)
 				return false
 			}
-			if activeTerm.MouseTracking() && (e.State&platform.ModShift) == 0 {
-				if a.sendMouseEvent(64, true, int(e.EventX), int(e.EventY), e.State) {
+			wheelPane, wheelRect := a.activePane(), a.activeRect()
+			if p := a.paneHitAt(int(e.EventX), int(e.EventY)); p != nil {
+				wheelPane, wheelRect = p, a.rects[p]
+			}
+			if wheelPane.Term.MouseTracking() && (e.State&platform.ModShift) == 0 {
+				if a.sendMouseEventTo(wheelPane, wheelRect, 64, true, int(e.EventX), int(e.EventY), e.State) {
 					return false
 				}
 			}
-			if activeTerm.IsAlt() {
-				writePTY(activePTY, []byte("\x1b[A\x1b[A\x1b[A"))
+			if wheelPane.Term.IsAlt() {
+				writePTY(wheelPane.PTY, []byte("\x1b[A\x1b[A\x1b[A"))
 			} else {
-				activeTerm.Scroll(3)
+				wheelPane.Term.Scroll(3)
 				a.triggerRedraw()
 			}
 		case 5:
@@ -578,15 +599,19 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 				a.applyZoom(platform.ActionZoomOut)
 				return false
 			}
-			if activeTerm.MouseTracking() && (e.State&platform.ModShift) == 0 {
-				if a.sendMouseEvent(65, true, int(e.EventX), int(e.EventY), e.State) {
+			wheelPane, wheelRect := a.activePane(), a.activeRect()
+			if p := a.paneHitAt(int(e.EventX), int(e.EventY)); p != nil {
+				wheelPane, wheelRect = p, a.rects[p]
+			}
+			if wheelPane.Term.MouseTracking() && (e.State&platform.ModShift) == 0 {
+				if a.sendMouseEventTo(wheelPane, wheelRect, 65, true, int(e.EventX), int(e.EventY), e.State) {
 					return false
 				}
 			}
-			if activeTerm.IsAlt() {
-				writePTY(activePTY, []byte("\x1b[B\x1b[B\x1b[B"))
+			if wheelPane.Term.IsAlt() {
+				writePTY(wheelPane.PTY, []byte("\x1b[B\x1b[B\x1b[B"))
 			} else {
-				activeTerm.Scroll(-3)
+				wheelPane.Term.Scroll(-3)
 				a.triggerRedraw()
 			}
 		}
@@ -774,16 +799,32 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 
 		switch action {
 		case platform.ActionNewTab:
-			newTab, err := a.createTab(a.canvas.Cols(), a.canvas.Rows(), a.currentWidth, a.currentHeight)
-			if err != nil {
+			if err := a.openTab(""); err != nil {
 				a.reportTabError(err)
-			} else {
-				a.tabs = append(a.tabs, newTab)
-				a.switchTab(len(a.tabs) - 1)
 			}
 			return false
 		case platform.ActionCloseTab:
-			a.closeTab(a.activeTabIdx)
+			if p := a.activePane(); p != nil {
+				a.closePane(p)
+			}
+			return false
+		case platform.ActionSplitVertical:
+			a.splitFocused(SplitVertical)
+			return false
+		case platform.ActionSplitHorizontal:
+			a.splitFocused(SplitHorizontal)
+			return false
+		case platform.ActionFocusLeft:
+			a.moveFocus(FocusLeft)
+			return false
+		case platform.ActionFocusRight:
+			a.moveFocus(FocusRight)
+			return false
+		case platform.ActionFocusUp:
+			a.moveFocus(FocusUp)
+			return false
+		case platform.ActionFocusDown:
+			a.moveFocus(FocusDown)
 			return false
 		case platform.ActionNextTab:
 			if len(a.tabs) > 1 {
@@ -829,14 +870,14 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 			if activeTerm.IsAlt() {
 				writePTY(activePTY, []byte("\x1b[5~"))
 			} else {
-				activeTerm.Scroll(a.canvas.Rows() / 2)
+				activeTerm.Scroll(a.paneRows / 2)
 				a.triggerRedraw()
 			}
 		case platform.ActionScrollDown:
 			if activeTerm.IsAlt() {
 				writePTY(activePTY, []byte("\x1b[6~"))
 			} else {
-				activeTerm.Scroll(-a.canvas.Rows() / 2)
+				activeTerm.Scroll(-a.paneRows / 2)
 				a.triggerRedraw()
 			}
 		case platform.ActionScrollTop:
@@ -968,17 +1009,7 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 			a.currentHeight = e.Height
 
 			a.canvas.Resize(int(a.currentWidth), int(a.currentHeight))
-			newCols := a.canvas.Cols()
-			newRows := a.canvas.Rows()
-
-			if newCols > 0 && newRows > 0 && (newCols != a.currentCols || newRows != a.currentRows) {
-				a.currentCols = newCols
-				a.currentRows = newRows
-				for _, t := range a.tabs {
-					t.Term.Resize(newCols, newRows)
-					_ = t.PTY.Resize(uint16(newCols), uint16(newRows), a.currentWidth, a.currentHeight)
-				}
-			}
+			a.relayout()
 
 			if a.isSearchOpen {
 				a.updateSearchMatches()

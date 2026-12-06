@@ -31,7 +31,7 @@ I wanted a terminal whose source I could read in an afternoon. Most terminals ar
 
 Terrat is a single Go binary. No CGO, no runtime dependencies, no 400 MB install. It starts quickly and sticks to the handful of things a terminal needs to do.
 
-It won't replace Alacritty or Kitty for everyone. What it adds is small: tabs that show what they're running, and typo fixes before you hit Enter.
+It won't replace Alacritty or Kitty for everyone. What it adds is small: tabs and split panes that show what they're running, and typo fixes before you hit Enter.
 
 ## What it does
 
@@ -46,6 +46,10 @@ History and path suggestions come from your own shell history (`~/.bash_history`
 ### Tabs
 
 Every tab is its own PTY with its own shell. The tab title shows what's running (`bash`, `nvim`, `htop`), so you can tell them apart. Close the last tab and the window goes with it. Drag any edge to resize; the running program gets a `SIGWINCH` and redraws.
+
+### Split panes
+
+Split a tab into several shells: `Ctrl+Shift+E` puts a new pane beside the current one, `Ctrl+Shift+O` puts one below. The new shell starts in the same directory. Move between panes with `Ctrl+Shift+Arrow` or by clicking; the focused pane has a coloured frame. Each pane has its own scrollback and scrollbar, and the mouse wheel scrolls the pane under the pointer. `Ctrl+Shift+W` closes the focused pane; when the last one goes, so does the tab.
 
 ### Search the scrollback
 
@@ -79,10 +83,18 @@ The scrollbar drags, and clicking the track jumps where you click. Dead keys and
 | Shortcut | Action |
 | :--- | :--- |
 | `Ctrl + Shift + T` | Open new tab |
-| `Ctrl + Shift + W` | Close active tab |
+| `Ctrl + Shift + W` | Close active pane (and the tab with its last pane) |
 | `Ctrl + Tab` / `Ctrl + PageDown` | Switch to next tab |
 | `Ctrl + Shift + Tab` / `Ctrl + PageUp` | Switch to previous tab |
 | `Alt + 1` .. `Alt + 9` | Jump directly to tabs 1 through 9 |
+
+### Panes
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl + Shift + E` | Split side by side |
+| `Ctrl + Shift + O` | Split top and bottom |
+| `Ctrl + Shift + Arrow` | Focus the pane in that direction |
+| `Left Click` | Focus the clicked pane |
 
 ### Clipboard & selection
 | Shortcut | Action |
@@ -262,7 +274,7 @@ go test ./internal/terminal ./internal/render ./internal/autosuggest -run '^$' -
 ## What it doesn't do (yet)
 
 - No native Wayland backend — it runs through XWayland.
-- No split panes yet. Tabs only.
+- Panes split in half; dividers can't be dragged yet, and there is no pane zoom.
 
 ---
 

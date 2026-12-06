@@ -38,4 +38,10 @@ const (
 	ActionSwitchTab8
 	ActionSwitchTab9
 	ActionToggleDiagnostics
+	ActionSplitVertical
+	ActionSplitHorizontal
+	ActionFocusLeft
+	ActionFocusRight
+	ActionFocusUp
+	ActionFocusDown
 )

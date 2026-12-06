@@ -623,6 +623,22 @@ func (kh *KeyHandler) Translate(ev xproto.KeyPressEvent, flags ...bool) ([]byte,
 		if keysym == 'D' || keysym == 'd' {
 			return nil, ActionToggleDiagnostics
 		}
+		if keysym == 'E' || keysym == 'e' {
+			return nil, ActionSplitVertical
+		}
+		if keysym == 'O' || keysym == 'o' {
+			return nil, ActionSplitHorizontal
+		}
+		switch keysym {
+		case 0xff51, 0xff96:
+			return nil, ActionFocusLeft
+		case 0xff52, 0xff97:
+			return nil, ActionFocusUp
+		case 0xff53, 0xff98:
+			return nil, ActionFocusRight
+		case 0xff54, 0xff99:
+			return nil, ActionFocusDown
+		}
 		if keysym == 0xff09 || keysym == 0xfe20 {
 			return nil, ActionPrevTab
 		}
