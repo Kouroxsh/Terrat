@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="assets/icon.png" width="96" height="96" alt="Terrat logo">
-</p>
-
 <h1 align="center">Terrat</h1>
 
 <p align="center">
