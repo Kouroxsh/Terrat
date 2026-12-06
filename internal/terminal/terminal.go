@@ -1034,6 +1034,9 @@ func (t *Terminal) processRune(r rune) {
 		case ']':
 			t.state = stateOSC
 			t.oscBuffer = nil
+		case 'P', 'X', '^', '_':
+			// DCS / SOS / PM / APC: swallow the payload up to the string terminator.
+			t.state = stateOSCDiscard
 		case '(', ')', '*', '+':
 			t.state = stateCharset
 		case '7':
@@ -1398,6 +1401,15 @@ func (t *Terminal) executeCSI(cmd rune) {
 	for i, p := range t.csiParams {
 		val, _ := strconv.Atoi(p)
 		args[i] = val
+	}
+
+	// Ignore sequences with a private leader that we do not implement, instead
+	// of mis-executing them (CSI ? u, CSI > 4 ; 1 m, CSI = ... c).
+	if t.csiLeader == '=' || (t.csiLeader == '>' && cmd != 'c') {
+		return
+	}
+	if t.csiPrivate && cmd != 'h' && cmd != 'l' && cmd != 'n' && cmd != 'J' && cmd != 'K' {
+		return
 	}
 
 	arg := func(idx, defaultVal int) int {

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/Kouroxsh/Terrat/assets"
 	"github.com/Kouroxsh/Terrat/internal/autosuggest"
@@ -85,6 +86,7 @@ type App struct {
 
 	currentInputBuffer string
 	activeGhostText    string
+	ghostEscapesSpace  bool
 	activeDiag         *render.DiagnosticInfo
 	suggestEngine      *autosuggest.Engine
 
@@ -335,7 +337,22 @@ func (a *App) isPasswordPrompt(term *terminal.Terminal) bool {
 	return false
 }
 
+// Ghost text is drawn separately from the terminal grid and cannot be shaped
+// together with the typed Arabic prefix. Suppress it for Arabic-script input
+// or suggestions; otherwise the user would see unshaped glyphs.
+func visibleGhostText(input, suggestion string) string {
+	for _, text := range []string{input, suggestion} {
+		for _, r := range text {
+			if unicode.Is(unicode.Arabic, r) || r == '\u200c' || r == '\u200d' {
+				return ""
+			}
+		}
+	}
+	return suggestion
+}
+
 func (a *App) updateGhostText() {
+	a.ghostEscapesSpace = false
 	if a.activeTabIdx >= len(a.tabs) {
 		a.activeGhostText = ""
 		return
@@ -351,7 +368,9 @@ func (a *App) updateGhostText() {
 	}
 	trimmed := strings.TrimLeft(a.currentInputBuffer, " ")
 	if len(trimmed) >= 1 {
-		a.activeGhostText = a.suggestEngine.Suggest(trimmed, curTab.PTY.GetCwd())
+		suggestion, escapes := a.suggestEngine.SuggestEx(trimmed, curTab.PTY.GetCwd())
+		a.activeGhostText = visibleGhostText(trimmed, suggestion)
+		a.ghostEscapesSpace = escapes && a.activeGhostText != ""
 	} else {
 		a.activeGhostText = ""
 	}

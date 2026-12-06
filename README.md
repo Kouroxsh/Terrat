@@ -232,7 +232,7 @@ go test ./internal/terminal ./internal/render ./internal/autosuggest -run '^$' -
 
 ## What it doesn't do (yet)
 
-- No Arabic-script shaping: Persian and Arabic text renders as replacement glyphs for now. Widths are correct (ZWNJ is zero-width), shaping is a separate job.
+- Persian and Arabic text is shaped per run (bundled IBM Plex Sans Arabic) inside the cell grid. There is no full-line bidi layout yet, so RTL runs are left-anchored and the caret sits at the visual end of the run.
 - No native Wayland backend — it runs through XWayland.
 - No split panes yet. Tabs only.
 

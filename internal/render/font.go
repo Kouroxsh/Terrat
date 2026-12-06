@@ -19,6 +19,8 @@ type GlyphMask struct {
 	Height  int
 	OriginX int
 	Alpha   []byte
+	// Clusters maps each pixel column of a shaped Arabic run to its source rune index.
+	Clusters []int
 }
 
 type fallbackFont struct {
@@ -34,6 +36,9 @@ type FontEngine struct {
 	face       font.Face
 	ttf        *truetype.Font
 	fontSize   float64
+
+	arabic       *arabicRenderer
+	arabicLoaded bool
 
 	mu sync.RWMutex
 
@@ -284,6 +289,10 @@ func (fe *FontEngine) SetFontSize(size float64) error {
 
 	fe.otherCache = make(map[uint64]*GlyphMask)
 	fe.wideCache = make(map[uint64]*GlyphMask)
+	if fe.arabic != nil {
+		clear(fe.arabic.cache)
+		clear(fe.arabic.widthCache)
+	}
 	fe.mu.Unlock()
 
 	fe.fbMu.Lock()

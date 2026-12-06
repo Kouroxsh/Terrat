@@ -285,13 +285,21 @@ func foldPrefixLen(s, prefix string) int {
 }
 
 func (e *Engine) Suggest(input string, cwd ...string) string {
+	suffix, _ := e.SuggestEx(input, cwd...)
+	return suffix
+}
+
+// SuggestEx is like Suggest, but also reports whether accepting the suggestion
+// requires turning the trailing space of input into an escaped space ("\\ "),
+// which happens when the suggestion continues a file name containing spaces.
+func (e *Engine) SuggestEx(input string, cwd ...string) (string, bool) {
 	if len(input) < 1 {
-		return ""
+		return "", false
 	}
 
 	if len(cwd) > 0 && cwd[0] != "" {
-		if pathSuffix := suggestPath(input, cwd[0]); pathSuffix != "" {
-			return pathSuffix
+		if pathSuffix, esc := suggestPathEx(input, cwd[0]); pathSuffix != "" {
+			return pathSuffix, esc
 		}
 	}
 
@@ -300,11 +308,11 @@ func (e *Engine) Suggest(input string, cwd ...string) string {
 
 	for _, cmd := range e.history {
 		if idx := foldPrefixLen(cmd, input); idx >= 0 && idx < len(cmd) {
-			return cmd[idx:]
+			return cmd[idx:], false
 		}
 	}
 
-	return ""
+	return "", false
 }
 
 const dirCacheTTL = time.Second
@@ -368,8 +376,13 @@ func expandTilde(token string) string {
 }
 
 func suggestPath(input string, cwd string) string {
+	suffix, _ := suggestPathEx(input, cwd)
+	return suffix
+}
+
+func suggestPathEx(input string, cwd string) (string, bool) {
 	if cwd == "" || len(input) == 0 {
-		return ""
+		return "", false
 	}
 
 	inDouble := false
@@ -435,7 +448,7 @@ func suggestPath(input string, cwd string) string {
 	pathToSearch := unescapedToken.String()
 
 	if lastTokenStart == 0 && !isQuoted && !strings.ContainsAny(cleanToken, "/~.") {
-		return ""
+		return "", false
 	}
 
 	searchPath := expandTilde(pathToSearch)
@@ -474,7 +487,7 @@ func suggestPath(input string, cwd string) string {
 
 	entries, err := cachedReadDir(searchDir)
 	if err != nil {
-		return ""
+		return "", false
 	}
 
 	for _, entry := range entries {
@@ -492,13 +505,13 @@ func suggestPath(input string, cwd string) string {
 
 			if isQuoted {
 				if entry.IsDir() {
-					return suffix
+					return suffix, false
 				}
-				return suffix + string(quoteChar)
+				return suffix + string(quoteChar), false
 			}
 
 			suffix = strings.ReplaceAll(suffix, " ", "\\ ")
-			return suffix
+			return suffix, false
 		}
 	}
 
@@ -522,11 +535,11 @@ func suggestPath(input string, cwd string) string {
 						suffix += dirSep
 					}
 					suffix = strings.ReplaceAll(suffix, " ", "\\ ")
-					return suffix
+					return suffix, true
 				}
 			}
 		}
 	}
 
-	return ""
+	return "", false
 }

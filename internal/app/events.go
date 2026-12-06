@@ -200,6 +200,7 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 			rawX := int(e.EventX)
 			gridEndY := a.gridStartY + (a.canvas.Rows() * a.charH)
 			cx, cy := a.toCellCoords(rawX, rawY)
+			cx = a.canvas.LogicalColumnAt(rawX, cy, cx)
 			a.lastDragCol = cx
 
 			if rawY < a.gridStartY {
@@ -232,14 +233,16 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 				matches := urlRegex.FindAllStringIndex(rowStr, -1)
 				var foundURL *render.URLRange
 				for _, m := range matches {
-					startCol, endCol := m[0], m[1]
+					// Regex offsets are bytes; grid columns are runes.
+					startCol := utf8.RuneCountInString(rowStr[:m[0]])
+					endCol := utf8.RuneCountInString(rowStr[:m[1]])
 					if cx >= startCol && cx < endCol {
-						rawURL := rowStr[startCol:endCol]
+						rawURL := rowStr[m[0]:m[1]]
 						urlStr := strings.TrimRight(rawURL, ".,;:!?)'\"")
 						foundURL = &render.URLRange{
 							Row:      cy,
 							StartCol: startCol,
-							EndCol:   startCol + len(urlStr) - 1,
+							EndCol:   startCol + utf8.RuneCountInString(urlStr) - 1,
 							URL:      urlStr,
 						}
 						break
@@ -458,6 +461,7 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 
 			now := time.Now()
 			cx, cy := a.toCellCoords(int(e.EventX), int(e.EventY))
+			cx = a.canvas.LogicalColumnAt(int(e.EventX), cy, cx)
 			dx := int(e.EventX) - a.lastClickX
 			dy := int(e.EventY) - a.lastClickY
 			if dx < 0 {
@@ -853,7 +857,7 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 					if a.activeGhostText != "" && !activeTerm.IsAlt() {
 						isAcceptKey := (keysym == 0xff53) || (keysym == 0xff09 && (e.State&platform.ModShift) == 0)
 						if isAcceptKey {
-							if len(a.currentInputBuffer) > 0 && a.currentInputBuffer[len(a.currentInputBuffer)-1] == ' ' && !strings.HasSuffix(a.currentInputBuffer, "\\ ") {
+							if a.ghostEscapesSpace && len(a.currentInputBuffer) > 0 && a.currentInputBuffer[len(a.currentInputBuffer)-1] == ' ' && !strings.HasSuffix(a.currentInputBuffer, "\\ ") {
 								writePTY(activePTY, []byte{0x08, '\\', ' '})
 								a.currentInputBuffer = a.currentInputBuffer[:len(a.currentInputBuffer)-1] + "\\ "
 							}
@@ -861,6 +865,7 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 							writePTY(activePTY, toWrite)
 							a.currentInputBuffer += a.activeGhostText
 							a.activeGhostText = ""
+							a.ghostEscapesSpace = false
 							activeTerm.ClearSelection()
 							activeTerm.ResetScroll()
 							a.triggerRedraw()

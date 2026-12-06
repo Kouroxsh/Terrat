@@ -429,3 +429,17 @@ func TestIncrOutStateNextChunk(t *testing.T) {
 		t.Fatal("empty transfer must be done immediately")
 	}
 }
+
+func TestKeysymToRunePersianArabic(t *testing.T) {
+	cases := map[xproto.Keysym]rune{
+		0x05d3: 'س', 0x05e4: 'ل', 0x05c7: 'ا', 0x05e5: 'م',
+		0x05ac: '،', 0x05bb: '؛', 0x05bf: '؟', 0x05ee: 'َ',
+		0x0100067e: 'پ', 0x010006cc: 'ی', 0x010006af: 'گ', 0x0100200c: '\u200c',
+	}
+	for sym, want := range cases {
+		r, ok := KeysymToRune(sym)
+		if !ok || r != want {
+			t.Fatalf("keysym %#x: got %q ok=%v, want %q", sym, r, ok, want)
+		}
+	}
+}
