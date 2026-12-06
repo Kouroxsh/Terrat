@@ -10,19 +10,23 @@ import (
 )
 
 type tabTitleMsg struct {
-	tabID int
-	title string
+	paneID int
+	title  string
 }
 
-type Tab struct {
-	ID        int
-	Title     string
-	Term      *terminal.Terminal
-	PTY       *pty.TerminalPTY
-	ctx       context.Context
-	cancel    context.CancelFunc
-	closeOnce sync.Once
-	HasBell   bool
+// Pane is one shell session: a PTY, the terminal it draws into, and the
+// goroutines that connect them.
+type Pane struct {
+	ID    int
+	Title string
+	Term  *terminal.Terminal
+	PTY   *pty.TerminalPTY
+	// cols and rows are the size the terminal and PTY were last set to.
+	cols, rows int
+	ctx        context.Context
+	cancel     context.CancelFunc
+	closeOnce  sync.Once
+	HasBell    bool
 
 	wg   sync.WaitGroup
 	done chan struct{}
@@ -32,23 +36,23 @@ type Tab struct {
 	exitCode  int
 }
 
-func (t *Tab) Done() <-chan struct{} {
+func (t *Pane) Done() <-chan struct{} {
 	return t.done
 }
 
-func (t *Tab) ExitCode() int {
+func (t *Pane) ExitCode() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.exitCode
 }
 
-func (t *Tab) ExitState() *os.ProcessState {
+func (t *Pane) ExitState() *os.ProcessState {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.exitState
 }
 
-func (t *Tab) Close() {
+func (t *Pane) Close() {
 	t.closeOnce.Do(func() {
 		if t.cancel != nil {
 			t.cancel()
@@ -59,9 +63,10 @@ func (t *Tab) Close() {
 	})
 }
 
-func createTab(
+func createPane(
 	ctx context.Context,
 	id int,
+	dir string,
 	cols, rows int,
 	pixelWidth, pixelHeight uint16,
 	th *terminal.Theme,
@@ -69,8 +74,8 @@ func createTab(
 	ptyDataNotifyCh chan<- int,
 	tabTitleNotifyCh chan<- tabTitleMsg,
 	customCmd ...string,
-) (*Tab, error) {
-	pMaster, err := pty.Start(uint16(cols), uint16(rows), pixelWidth, pixelHeight, customCmd...)
+) (*Pane, error) {
+	pMaster, err := pty.StartIn(dir, uint16(cols), uint16(rows), pixelWidth, pixelHeight, customCmd...)
 	if err != nil {
 		return nil, err
 	}
@@ -85,11 +90,13 @@ func createTab(
 
 	tabCtx, tabCancel := context.WithCancel(ctx)
 
-	tab := &Tab{
+	tab := &Pane{
 		ID:       id,
 		Title:    initialTitle,
 		Term:     t,
 		PTY:      pMaster,
+		cols:     cols,
+		rows:     rows,
 		ctx:      tabCtx,
 		cancel:   tabCancel,
 		exitCode: -1,
@@ -152,7 +159,7 @@ func createTab(
 					return
 				}
 				select {
-				case tabTitleNotifyCh <- tabTitleMsg{tabID: id, title: title}:
+				case tabTitleNotifyCh <- tabTitleMsg{paneID: id, title: title}:
 				case <-tab.ctx.Done():
 					return
 				}

@@ -34,6 +34,12 @@ type TerminalPTY struct {
 }
 
 func Start(cols, rows, pixelWidth, pixelHeight uint16, customCmd ...string) (*TerminalPTY, error) {
+	return StartIn("", cols, rows, pixelWidth, pixelHeight, customCmd...)
+}
+
+// StartIn is Start with a working directory for the child. An empty dir, or
+// one that is not an existing directory, keeps the current directory.
+func StartIn(dir string, cols, rows, pixelWidth, pixelHeight uint16, customCmd ...string) (*TerminalPTY, error) {
 	var cmd *exec.Cmd
 	var shellName string
 	if len(customCmd) > 0 && customCmd[0] != "" {
@@ -62,6 +68,11 @@ func Start(cols, rows, pixelWidth, pixelHeight uint16, customCmd ...string) (*Te
 		"TERRAT_TERMINAL=1",
 	}
 	cmd.Env = append(cleanEnv, customEnv...)
+	if dir != "" {
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			cmd.Dir = dir
+		}
+	}
 
 	ws := &pty.Winsize{
 		Rows: rows,

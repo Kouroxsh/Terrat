@@ -3,6 +3,7 @@
 package pty
 
 import (
+	"path/filepath"
 	"sync"
 	"syscall"
 	"testing"
@@ -130,4 +131,37 @@ func TestForegroundAndCwdLiveness(t *testing.T) {
 	if cwd := p.GetCwd(); cwd != "" {
 		t.Fatalf("GetCwd = %q after Close, want empty", cwd)
 	}
+}
+
+func TestStartInSetsWorkingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	want, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	p, err := StartIn(dir, 80, 24, 0, 0, "sleep", "30")
+	if err != nil {
+		t.Fatalf("StartIn: %v", err)
+	}
+	defer p.Close()
+	go func() { _, _ = p.Wait() }()
+
+	var got string
+	deadline := time.Now().Add(5 * time.Second)
+	for got == "" && time.Now().Before(deadline) {
+		got = p.GetCwd()
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got != want {
+		t.Fatalf("cwd = %q, want %q", got, want)
+	}
+}
+
+func TestStartInIgnoresMissingDirectory(t *testing.T) {
+	p, err := StartIn(filepath.Join(t.TempDir(), "missing"), 80, 24, 0, 0, "sleep", "30")
+	if err != nil {
+		t.Fatalf("StartIn with missing dir should fall back, got %v", err)
+	}
+	defer p.Close()
+	go func() { _, _ = p.Wait() }()
 }

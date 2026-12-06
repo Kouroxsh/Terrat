@@ -270,19 +270,79 @@ func (c *Canvas) setPixel(x, y int, pixel uint32) {
 	}
 }
 
+// Render draws the whole window for a single terminal that fills the content
+// area: chrome, the terminal grid and the window border.
 func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo string, tabs []TabInfo, searchMatches []SearchMatch, activeSearchIdx int, hoveredURL *URLRange, ghostText string, diag *DiagnosticInfo) {
-	term.RLock()
-	defer term.RUnlock()
+	c.RenderChrome(term.Theme(), hudInfo, tabs)
+	c.RenderPane(term, c.FullPaneView(), cursorBlink, searchMatches, activeSearchIdx, hoveredURL, ghostText, diag)
+	c.RenderBorder(term.Theme())
+}
+
+// PaneView says where a terminal grid is drawn.
+type PaneView struct {
+	// X, Y, W, H is the grid area in pixels.
+	X, Y, W, H int
+	// Focused panes draw the cursor, ghost text and diagnostics, and record
+	// the RTL runs used by LogicalColumnAt.
+	Focused bool
+	// ScrollX is the scrollbar's left edge; TrackY and TrackH its track.
+	ScrollX, TrackY, TrackH int
+}
+
+// ContentRect is the area panes are laid out in: the window minus the header
+// and padding.
+func (c *Canvas) ContentRect() (x, y, w, h int) {
+	x = PaddingLeft
+	y = HeaderHeight + PaddingTop
+	w = max(c.Width-PaddingLeft-PaddingRight, c.fontEngine.CharWidth())
+	h = max(c.Height-HeaderHeight-PaddingTop-PaddingBottom, c.fontEngine.CharHeight())
+	return
+}
+
+// FullPaneView is the view of a single pane filling the content area, with the
+// scrollbar in the right padding as it has always been drawn.
+func (c *Canvas) FullPaneView() PaneView {
+	x, y, w, h := c.ContentRect()
+	return PaneView{
+		X: x, Y: y, W: w, H: h,
+		Focused: true,
+		ScrollX: c.Width - 7,
+		TrackY:  HeaderHeight + 4,
+		TrackH:  c.Height - HeaderHeight - 8,
+	}
+}
+
+// RenderBorder draws the 1px window border.
+func (c *Canvas) RenderBorder(th *terminal.Theme) {
+	DrawRectBorder(c.Pixels, c.Stride, 0, 0, c.Width, c.Height, th.Border.ToPixel())
+}
+
+// RenderDividers draws a line in the middle of every gap between panes and,
+// when focused is non-empty, an accent frame around the focused pane.
+func (c *Canvas) RenderDividers(th *terminal.Theme, gaps []PaneView, focused PaneView) {
+	line := th.HeaderLine.ToPixel()
+	for _, g := range gaps {
+		if g.W >= g.H {
+			DrawHLine(c.Pixels, c.Stride, g.X, g.Y+g.H/2, g.W, line)
+		} else {
+			DrawVLine(c.Pixels, c.Stride, g.X+g.W/2, g.Y, g.H, line)
+		}
+	}
+	if focused.W > 0 && focused.H > 0 {
+		DrawRectBorder(c.Pixels, c.Stride, focused.X-7, focused.Y-7, focused.W+14, focused.H+14, th.Cursor.ToPixel())
+	}
+}
+
+// RenderChrome draws the window background, header, tab bar, window buttons
+// and the HUD.
+func (c *Canvas) RenderChrome(th *terminal.Theme, hudInfo string, tabs []TabInfo) {
 
 	charW := c.fontEngine.CharWidth()
 	charH := c.fontEngine.CharHeight()
-	baseline := c.fontEngine.Baseline()
 
-	th := term.ThemeLocked()
 	defaultBGPixel := th.BG.ToPixel()
 	headerBGPixel := th.HeaderBG.ToPixel()
 	headerLinePixel := th.HeaderLine.ToPixel()
-	borderPixel := th.Border.ToPixel()
 	closeDotPixel := th.CloseDot.ToPixel()
 	badgeTextPixel := th.BadgeText.ToPixel()
 	mutedTextPixel := th.MutedText.ToPixel()
@@ -458,12 +518,31 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 		}
 	}
 
-	gridStartY := HeaderHeight + PaddingTop
-	gridStartX := PaddingLeft
+}
+
+// RenderPane draws one terminal grid into the view's rectangle.
+func (c *Canvas) RenderPane(term *terminal.Terminal, v PaneView, cursorBlink bool, searchMatches []SearchMatch, activeSearchIdx int, hoveredURL *URLRange, ghostText string, diag *DiagnosticInfo) {
+	term.RLock()
+	defer term.RUnlock()
+
+	charW := c.fontEngine.CharWidth()
+	charH := c.fontEngine.CharHeight()
+	baseline := c.fontEngine.Baseline()
+	th := term.ThemeLocked()
+	defaultBGPixel := th.BG.ToPixel()
+	isMC := (th.ID == "minecraft")
+
+	cols := max(v.W/charW, 1)
+	rows := max(v.H/charH, 1)
+
+	gridStartY := v.Y
+	gridStartX := v.X
 	curX, curY, curVis := term.CursorLocked()
+	// Only the focused pane shows a cursor.
+	curVis = curVis && v.Focused
 	renderCurX := curX
-	if renderCurX >= c.cols && c.cols > 0 {
-		renderCurX = c.cols - 1
+	if renderCurX >= cols && cols > 0 {
+		renderCurX = cols - 1
 	}
 	scrollOff := term.ScrollOffLocked()
 	effectiveCurY := curY
@@ -473,7 +552,7 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 
 	var highlights []byte
 	if len(searchMatches) > 0 {
-		needed := c.cols * c.rows
+		needed := cols * rows
 		if cap(c.searchHighlights) < needed {
 			c.searchHighlights = make([]byte, needed)
 		} else {
@@ -489,11 +568,11 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 		scrollOff := term.ScrollOffLocked()
 		for i, match := range searchMatches {
 			y := match.Row - sbLen + scrollOff
-			if y < 0 || y >= c.rows {
+			if y < 0 || y >= rows {
 				continue
 			}
-			for x := max(0, match.StartCol); x <= min(c.cols-1, match.EndCol); x++ {
-				idx := y*c.cols + x
+			for x := max(0, match.StartCol); x <= min(cols-1, match.EndCol); x++ {
+				idx := y*cols + x
 				if i == activeSearchIdx {
 					highlights[idx] = 2
 				} else if highlights[idx] == 0 {
@@ -503,16 +582,18 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 		}
 	}
 
-	c.arabicRuns = c.arabicRuns[:0]
-	for y := 0; y < c.rows; y++ {
+	if v.Focused {
+		c.arabicRuns = c.arabicRuns[:0]
+	}
+	for y := 0; y < rows; y++ {
 		cellY := gridStartY + (y * charH)
 
-		for x := 0; x < c.cols; x++ {
+		for x := 0; x < cols; x++ {
 			cell := term.GetCellLocked(x, y)
 			cellX := gridStartX + (x * charW)
 
 			if cell.Continuation {
-				if x == renderCurX && y == effectiveCurY && effectiveCurY < c.rows && curVis && cursorBlink {
+				if x == renderCurX && y == effectiveCurY && effectiveCurY < rows && curVis && cursorBlink {
 					if isMC {
 						DrawRectBorder(c.Pixels, c.Stride, cellX, cellY, charW, charH, 0x000000)
 						FillRect(c.Pixels, c.Stride, cellX+1, cellY+1, charW-2, charH-2, 0x55ffff)
@@ -538,7 +619,7 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 
 			var highlight byte
 			if len(highlights) > 0 {
-				highlight = highlights[y*c.cols+x]
+				highlight = highlights[y*cols+x]
 			}
 			isSearchMatch := highlight != 0
 			isActiveSearchMatch := highlight == 2
@@ -558,7 +639,7 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 				fg = th.SelectionFG
 			}
 
-			isCursor := (x == renderCurX && y == effectiveCurY && effectiveCurY < c.rows && curVis && cursorBlink)
+			isCursor := (x == renderCurX && y == effectiveCurY && effectiveCurY < rows && curVis && cursorBlink)
 			if isCursor {
 				if isMC {
 					curW := charW
@@ -638,7 +719,7 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 			}
 		}
 		if a := c.fontEngine.arabic; a != nil {
-			for x := 0; x < c.cols; {
+			for x := 0; x < cols; {
 				cell := term.GetCellLocked(x, y)
 				if !arabicRune(cell.Char) {
 					x++
@@ -650,7 +731,7 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 				// an attached zero-width mark (ZWNJ, harakat) after its base rune.
 				var rcol []int
 				hasMarks := false
-				for x < c.cols {
+				for x < cols {
 					cur := term.GetCellLocked(x, y)
 					r := cur.Char
 					if arabicRune(r) || (r >= '0' && r <= '9') {
@@ -665,7 +746,7 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 						continue
 					}
 					// Include spaces between Arabic words, but not surrounding text.
-					if r == ' ' && x+1 < c.cols && (arabicRune(term.GetCellLocked(x+1, y).Char) || (term.GetCellLocked(x+1, y).Char >= '0' && term.GetCellLocked(x+1, y).Char <= '9')) {
+					if r == ' ' && x+1 < cols && (arabicRune(term.GetCellLocked(x+1, y).Char) || (term.GetCellLocked(x+1, y).Char >= '0' && term.GetCellLocked(x+1, y).Char <= '9')) {
 						rs = append(rs, r)
 						rcol = append(rcol, x)
 						x++
@@ -685,12 +766,12 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 				// it as a caret at the visual end of the RTL text (its left edge)
 				// instead of leaving a block far away at the logical column.
 				endCaret := false
-				if y == effectiveCurY && curVis && x == renderCurX && x < c.cols && !isMC {
+				if y == effectiveCurY && curVis && x == renderCurX && x < cols && !isMC {
 					cc := term.GetCellLocked(x, y)
 					endCaret = (cc.Char == 0 || cc.Char == ' ') && !cc.Inverse && !cc.Underline &&
 						(cc.BG == 0 || cc.BG == terminal.ColorDefaultBG || cc.BG == th.BG)
 				}
-				if !isMC && x < c.cols {
+				if !isMC && x < cols {
 					naturalWidth := a.naturalWidth(text, arabicSize)
 					if naturalWidth > logicalWidth {
 						cursorAfter := y == effectiveCurY && curVis && x == renderCurX && !endCaret
@@ -698,13 +779,13 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 						if cursorAfter {
 							last++
 						}
-						safe := last <= c.cols
+						safe := last <= cols
 						for col := x; safe && col < last; col++ {
 							next := term.GetCellLocked(col, y)
 							if (next.Char != 0 && next.Char != ' ') ||
 								(next.BG != 0 && next.BG != terminal.ColorDefaultBG && next.BG != th.BG) ||
 								next.Inverse || next.Underline || term.IsSelectedLocked(col, y) ||
-								(len(highlights) > 0 && highlights[y*c.cols+col] != 0) ||
+								(len(highlights) > 0 && highlights[y*cols+col] != 0) ||
 								(y == effectiveCurY && curVis && col == renderCurX && !cursorAfter && !endCaret) {
 								safe = false
 							}
@@ -737,7 +818,9 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 						}
 					}
 				}
-				c.arabicRuns = append(c.arabicRuns, arabicVisualRun{row: y, pixelX: gridStartX + start*charW, start: start, clusters: clusterCols})
+				if v.Focused {
+					c.arabicRuns = append(c.arabicRuns, arabicVisualRun{row: y, pixelX: gridStartX + start*charW, start: start, clusters: clusterCols})
+				}
 				FillRect(c.Pixels, c.Stride, gridStartX+start*charW, cellY, mask.Width, charH, th.BG.ToPixel())
 				for px, cluster := range mask.Clusters {
 					if cluster < 0 || cluster >= len(rs) {
@@ -755,9 +838,9 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 					if shapedCell.Inverse {
 						fg, bg = bg, fg
 					}
-					if len(highlights) != 0 && highlights[y*c.cols+col] != 0 {
+					if len(highlights) != 0 && highlights[y*cols+col] != 0 {
 						bg = terminal.Color(0xe0af68)
-						if highlights[y*c.cols+col] == 2 {
+						if highlights[y*cols+col] == 2 {
 							bg = terminal.Color(0x9ece6a)
 						}
 						fg = terminal.Color(0x15161e)
@@ -803,14 +886,14 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 		}
 	}
 
-	if ghostText != "" && !term.IsAltLocked() && scrollOff == 0 && effectiveCurY >= 0 && effectiveCurY < c.rows {
+	if ghostText != "" && !term.IsAltLocked() && scrollOff == 0 && effectiveCurY >= 0 && effectiveCurY < rows {
 		ghostY := gridStartY + (effectiveCurY * charH)
 		ghostFGPixel := th.MutedText.ToPixel()
 		ghostBGPixel := defaultBGPixel
 
 		gx := curX
 		for _, r := range ghostText {
-			if gx >= c.cols {
+			if gx >= cols {
 				break
 			}
 			cell := term.GetCellLocked(gx, effectiveCurY)
@@ -830,7 +913,7 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 		}
 	}
 
-	if diag != nil && !term.IsAltLocked() && scrollOff == 0 && effectiveCurY >= 0 && effectiveCurY < c.rows {
+	if diag != nil && !term.IsAltLocked() && scrollOff == 0 && effectiveCurY >= 0 && effectiveCurY < rows {
 		diagMsg := "💡 " + diag.Message
 		if diag.Suggestion != "" {
 			diagMsg += "  •  " + diag.Suggestion
@@ -845,20 +928,20 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 		tipW := displayWidth(diagMsg)*charW + tipPadX*2
 		tipH := charH + tipPadY*2
 
-		if tipW > c.Width-30 {
-			tipW = c.Width - 30
+		if tipW > v.W+2 {
+			tipW = v.W + 2
 		}
 
 		tipX := gridStartX + (curX * charW)
-		if tipX+tipW > c.Width-16 {
-			tipX = c.Width - tipW - 16
+		if tipX+tipW > v.X+v.W {
+			tipX = v.X + v.W - tipW
 		}
 		if tipX < gridStartX {
 			tipX = gridStartX
 		}
 
 		tipY := gridStartY + ((effectiveCurY + 1) * charH) + 4
-		if tipY+tipH > c.Height-PaddingBottom {
+		if tipY+tipH > v.Y+v.H {
 			tipY = gridStartY + ((effectiveCurY - 1) * charH) - 4
 		}
 
@@ -877,11 +960,11 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 
 	maxScroll := term.ScrollbackLenLocked()
 	if maxScroll > 0 {
-		trackY := HeaderHeight + 4
-		trackH := c.Height - HeaderHeight - 8
+		trackY := v.TrackY
+		trackH := v.TrackH
 		if trackH > 24 {
-			totalLines := maxScroll + c.rows
-			thumbH := (c.rows * trackH) / totalLines
+			totalLines := maxScroll + rows
+			thumbH := (rows * trackH) / totalLines
 			if thumbH < 20 {
 				thumbH = 20
 			}
@@ -891,7 +974,7 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 			progress := float64(maxScroll-scrollOff) / float64(maxScroll)
 			thumbY := trackY + int(progress*float64(trackH-thumbH))
 			thumbW := 5
-			thumbX := c.Width - thumbW - 2
+			thumbX := v.ScrollX
 
 			FillRect(c.Pixels, c.Stride, thumbX, trackY, thumbW, trackH, th.HeaderBG.ToPixel())
 
@@ -903,7 +986,6 @@ func (c *Canvas) Render(term *terminal.Terminal, cursorBlink bool, hudInfo strin
 		}
 	}
 
-	DrawRectBorder(c.Pixels, c.Stride, 0, 0, c.Width, c.Height, borderPixel)
 }
 
 type PrefOption struct {

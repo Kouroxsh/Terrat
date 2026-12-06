@@ -443,3 +443,35 @@ func TestKeysymToRunePersianArabic(t *testing.T) {
 		}
 	}
 }
+
+func TestTranslatePaneShortcuts(t *testing.T) {
+	cases := []struct {
+		sym  xproto.Keysym
+		want ActionType
+	}{
+		{'E', ActionSplitVertical},
+		{'e', ActionSplitVertical},
+		{'O', ActionSplitHorizontal},
+		{'o', ActionSplitHorizontal},
+		{0xff51, ActionFocusLeft},
+		{0xff52, ActionFocusUp},
+		{0xff53, ActionFocusRight},
+		{0xff54, ActionFocusDown},
+		{0xff96, ActionFocusLeft},
+		{0xff99, ActionFocusDown},
+	}
+	for _, c := range cases {
+		kh := testKeyHandler([]xproto.Keysym{c.sym})
+		b, act := kh.Translate(xproto.KeyPressEvent{Detail: 10, State: ModCtrl | ModShift})
+		if act != c.want || b != nil {
+			t.Fatalf("Ctrl+Shift+0x%x: got act=%v b=%q, want %v", c.sym, act, b, c.want)
+		}
+	}
+
+	// Without Shift, Ctrl+Arrow still goes to the program.
+	kh := testKeyHandler([]xproto.Keysym{0xff53})
+	b, act := kh.Translate(xproto.KeyPressEvent{Detail: 10, State: ModCtrl})
+	if act != ActionNone || len(b) == 0 {
+		t.Fatalf("Ctrl+Right: got act=%v b=%q", act, b)
+	}
+}

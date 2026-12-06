@@ -107,9 +107,10 @@ func TestTabCreationAndCancellation(t *testing.T) {
 	tabTitleNotifyCh := make(chan tabTitleMsg, 4)
 
 	th := terminal.ThemeTokyoNight
-	tab, err := createTab(
+	tab, err := createPane(
 		ctx,
 		1,
+		"",
 		80,
 		24,
 		800,
@@ -166,8 +167,8 @@ func TestTabExitCodePropagated(t *testing.T) {
 	ptyDataNotifyCh := make(chan int, 16)
 	tabTitleNotifyCh := make(chan tabTitleMsg, 4)
 
-	tab, err := createTab(
-		ctx, 1, 80, 24, 800, 600,
+	tab, err := createPane(
+		ctx, 1, "", 80, 24, 800, 600,
 		terminal.ThemeTokyoNight,
 		tabExitNotifyCh, ptyDataNotifyCh, tabTitleNotifyCh,
 		"sh", "-c", "exit 3",
