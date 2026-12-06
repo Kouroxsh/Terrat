@@ -35,10 +35,6 @@ It won't replace Alacritty or Kitty for everyone. What it adds is small: tabs th
 
 ## What it does
 
-### Tabs
-
-Every tab is its own PTY with its own shell. The tab title shows what's running (`bash`, `nvim`, `htop`), so you can tell them apart. Close the last tab and the window goes with it. Drag any edge to resize; the running program gets a `SIGWINCH` and redraws.
-
 ### Typo fixes and suggestions
 
 Type `gti` and Terrat quietly offers `git`. Type `git puch` and it offers `git push`. It checks commands, subcommands, quotes, and separators (`&&`, `||`, `;`, `|`), and it will flag a command that probably wants `sudo` before you run it. File paths are left alone.
@@ -46,6 +42,10 @@ Type `gti` and Terrat quietly offers `git`. Type `git puch` and it offers `git p
 `Alt+Enter` applies the fix. `Ctrl+Shift+D` turns it off.
 
 History and path suggestions come from your own shell history (`~/.bash_history` or `~/.zsh_history`). `Tab` or `Right Arrow` accepts one. Paths with spaces, quotes, and `~` complete correctly.
+
+### Tabs
+
+Every tab is its own PTY with its own shell. The tab title shows what's running (`bash`, `nvim`, `htop`), so you can tell them apart. Close the last tab and the window goes with it. Drag any edge to resize; the running program gets a `SIGWINCH` and redraws.
 
 ### Search the scrollback
 
@@ -65,7 +65,7 @@ CJK characters and emoji take two cells. Combining marks and the ZWNJ take zero.
 
 ### Themes
 
-`Ctrl+,` or `Ctrl+Shift+P` opens Preferences: Tokyo Night, Catppuccin Mocha, Minecraft (with blocky titlebar buttons), Tokyo Day, and Solarized Light — listed as "Solarized". Auto follows your desktop theme when it can tell what that is.
+`Ctrl+,` or `Ctrl+Shift+P` opens Preferences: Tokyo Night, Catppuccin Mocha, Minecraft (with blocky titlebar buttons), Tokyo Day, and Solarized Light. Auto follows your desktop theme when it can tell what that is.
 
 ### Mouse and keyboard
 
@@ -172,6 +172,34 @@ Grab the latest release — `.deb`, `.rpm`, `.pkg.tar.zst`, and `.tar.gz` for am
 
 https://github.com/Kouroxsh/Terrat/releases/latest
 
+Then install the one for your distro:
+
+```bash
+# Debian / Ubuntu
+sudo apt install ./terrat_*.deb
+
+# Fedora / openSUSE
+sudo dnf install ./terrat-*.rpm
+
+# Arch Linux
+sudo pacman -U ./terrat-*.pkg.tar.zst
+```
+
+Remove it with your package manager as usual (`sudo apt remove terrat`, `sudo dnf remove terrat`, `sudo pacman -R terrat`).
+
+### Portable tarball
+
+No root needed. The tarball installs into your home directory: the binary to `~/.local/bin`, plus a desktop entry and icon.
+
+```bash
+tar -xzf terrat-v*-linux-amd64.tar.gz
+cd terrat-v*-linux-amd64
+./install.sh
+
+# To remove it later
+./install.sh --uninstall
+```
+
 ### From source
 
 ```bash
@@ -184,6 +212,9 @@ make build
 
 # Install to ~/go/bin, with a desktop entry and icon
 make install
+
+# Uninstall what make install added
+./packaging/install.sh --uninstall
 
 # Build Linux release packages (.deb, .rpm, .pkg.tar.zst, .tar.gz) via nfpm
 make package
