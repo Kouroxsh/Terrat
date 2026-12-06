@@ -1,18 +1,16 @@
 <!DOCTYPE html>
-<html lang="en" class="scroll-smooth">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/png" href="./icon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Terrat (terrat) — Linux Terminal</title>
-    <meta name="description" content="Terrat is a terminal emulator for Linux, written in Go. It supports tabs, configurable themes, font scaling, search, and command diagnostics." />
-    
-    <!-- Fonts -->
+    <title>Terrat — the terminal that catches your typos</title>
+    <meta name="description" content="Terrat is a small, fast terminal for Linux that catches your typos before you hit Enter. Tabs, split panes, scrollback search and safe paste. Pure Go." />
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
   </head>
-  <body class="bg-[#1a1b26] text-[#c0caf5] font-sans antialiased selection:bg-[#364a82] selection:text-white min-h-screen">
+  <body class="bg-ink text-paper font-sans antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

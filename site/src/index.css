@@ -3,42 +3,28 @@
 @tailwind utilities;
 
 @layer base {
-  ::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
+  html {
+    scroll-behavior: smooth;
   }
-  ::-webkit-scrollbar-track {
-    background: #13141c;
-  }
-  ::-webkit-scrollbar-thumb {
-    background: #292e42;
-    border-radius: 2px;
-  }
-  ::-webkit-scrollbar-thumb:hover {
-    background: #3b4261;
+  ::selection {
+    background: #f2f3f5;
+    color: #111318;
   }
 }
 
-/* Custom hairline borders */
-.hairline-b {
-  border-bottom: 1px solid #292e42;
-}
-.hairline-r {
-  border-right: 1px solid #292e42;
-}
-.hairline-l {
-  border-left: 1px solid #292e42;
-}
-.hairline-t {
-  border-top: 1px solid #292e42;
-}
-.hairline-all {
-  border: 1px solid #292e42;
+@layer utilities {
+  .no-scrollbar { scrollbar-width: none; }
+  .no-scrollbar::-webkit-scrollbar { display: none; }
 }
 
-/* Subtle grid texture overlay */
-.bg-grid-pattern {
-  background-image: linear-gradient(to right, rgba(41, 46, 66, 0.25) 1px, transparent 1px),
-                    linear-gradient(to bottom, rgba(41, 46, 66, 0.25) 1px, transparent 1px);
-  background-size: 32px 32px;
+@keyframes blink {
+  0%, 50% { opacity: 1; }
+  50.01%, 100% { opacity: 0; }
+}
+.caret {
+  animation: blink 1.05s step-end infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .caret { animation: none; }
 }
