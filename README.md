@@ -232,7 +232,6 @@ go test ./internal/terminal ./internal/render ./internal/autosuggest -run '^$' -
 
 ## What it doesn't do (yet)
 
-- No Arabic-script shaping: Persian and Arabic text renders as replacement glyphs for now. Widths are correct (ZWNJ is zero-width), shaping is a separate job.
 - No native Wayland backend — it runs through XWayland.
 - No split panes yet. Tabs only.
 
