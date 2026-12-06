@@ -831,41 +831,18 @@ func (t *Terminal) Resize(newCols, newRows int) {
 		return
 	}
 
-	sbLines := logicalLines(t.scrollback, t.scrollbackWrapped)
-	gridLines := logicalLines(t.lines, t.linesWrapped)
-	allLines := sbLines
-
-	if len(gridLines) > 0 && len(t.linesWrapped) > 0 && t.linesWrapped[0] && len(allLines) > 0 {
-		allLines[len(allLines)-1] = append(allLines[len(allLines)-1], gridLines[0]...)
-		gridLines = gridLines[1:]
+	// The main screen's cursor is the live one, or the one saved when an
+	// alt-screen program started.
+	mainX, mainY := t.cursorX, t.cursorY
+	if t.isAlt {
+		mainX, mainY = t.savedX, t.savedY
 	}
-	allLines = append(allLines, gridLines...)
-	reflowed, reflowedWrapped := reflowLines(allLines, newCols)
-
-	var newScrollback [][]Cell
-	var newScrollbackWrapped []bool
-	if len(reflowed) > newRows {
-		newScrollback = reflowed[:len(reflowed)-newRows]
-		newScrollbackWrapped = reflowedWrapped[:len(reflowed)-newRows]
-		if len(newScrollback) > t.maxHistory {
-			newScrollback = newScrollback[len(newScrollback)-t.maxHistory:]
-			newScrollbackWrapped = newScrollbackWrapped[len(newScrollbackWrapped)-t.maxHistory:]
-		}
-		reflowed = reflowed[len(reflowed)-newRows:]
-		reflowedWrapped = reflowedWrapped[len(reflowedWrapped)-newRows:]
-	}
-	newLines := make([][]Cell, newRows)
-	newLinesWrapped := make([]bool, newRows)
-	for r := 0; r < newRows; r++ {
-		if r < len(reflowed) {
-			newLines[r] = reflowed[r]
-			newLinesWrapped[r] = reflowedWrapped[r]
-		} else {
-			newLines[r] = make([]Cell, newCols)
-			for c := range newLines[r] {
-				newLines[r][c] = EmptyCell()
-			}
-		}
+	newScrollback, newScrollbackWrapped, newLines, newLinesWrapped, newMainX, newMainY := reflowMain(
+		t.scrollback, t.scrollbackWrapped, t.lines, t.linesWrapped,
+		mainX, mainY, newCols, newRows, t.maxHistory,
+	)
+	if t.isAlt {
+		t.savedX, t.savedY = newMainX, newMainY
 	}
 
 	altLines := logicalLines(t.altLines, t.altWrapped)
@@ -913,6 +890,9 @@ func (t *Terminal) Resize(newCols, newRows int) {
 	t.scrollTop = 0
 	t.scrollBottom = newRows - 1
 
+	if !t.isAlt {
+		t.cursorX, t.cursorY = newMainX, newMainY
+	}
 	if t.cursorY >= newRows {
 		t.cursorY = newRows - 1
 	}
@@ -921,6 +901,116 @@ func (t *Terminal) Resize(newCols, newRows int) {
 	}
 	t.wrapNext = false
 	t.sel.Active = false
+}
+
+func blankRow(row []Cell) bool {
+	empty := EmptyCell()
+	for _, c := range row {
+		if !c.Equal(empty) {
+			return false
+		}
+	}
+	return true
+}
+
+// reflowMain rewraps the main screen (scrollback plus grid) to newCols and
+// keeps the cursor on the same character it was on. Blank rows below the
+// cursor are dropped, and the result is bottom-anchored with the cursor
+// always visible: shrinking pushes the oldest lines into scrollback, growing
+// pulls them back, and the shell's prompt stays where the cursor is.
+func reflowMain(sb [][]Cell, sbWrapped []bool, grid [][]Cell, gridWrapped []bool,
+	curX, curY, newCols, newRows, maxHistory int,
+) (newSB [][]Cell, newSBWrapped []bool, lines [][]Cell, linesWrapped []bool, newX, newY int) {
+	if curY >= len(grid) {
+		curY = len(grid) - 1
+	}
+	if curY < 0 {
+		curY = 0
+	}
+	keep := min(curY+1, len(grid))
+	for r := len(grid) - 1; r > curY; r-- {
+		if !blankRow(grid[r]) {
+			keep = r + 1
+			break
+		}
+	}
+
+	rows := make([][]Cell, 0, len(sb)+keep)
+	rows = append(rows, sb...)
+	rows = append(rows, grid[:keep]...)
+	wrappedAt := func(i int) bool {
+		if i < len(sb) {
+			return i < len(sbWrapped) && sbWrapped[i]
+		}
+		g := i - len(sb)
+		return g < len(gridWrapped) && gridWrapped[g]
+	}
+
+	// Join physical rows into logical lines, noting where the cursor is.
+	cursorRow := len(sb) + curY
+	var logical [][]Cell
+	cursorLine, cursorOff := -1, 0
+	for i, row := range rows {
+		joined := i > 0 && wrappedAt(i) && len(logical) > 0
+		if !joined {
+			logical = append(logical, nil)
+		}
+		last := len(logical) - 1
+		if i == cursorRow {
+			cursorLine, cursorOff = last, len(logical[last])+max(curX, 0)
+		}
+		logical[last] = append(logical[last], row...)
+	}
+
+	var out [][]Cell
+	var outWrapped []bool
+	absCursor := 0
+	for li, line := range logical {
+		r, w := reflowLines([][]Cell{line}, newCols)
+		if li == cursorLine {
+			need := cursorOff/newCols + 1
+			for len(r) < need {
+				row := make([]Cell, newCols)
+				for c := range row {
+					row[c] = EmptyCell()
+				}
+				r = append(r, row)
+				w = append(w, false)
+			}
+			absCursor = len(out) + cursorOff/newCols
+			newX = cursorOff % newCols
+		}
+		out = append(out, r...)
+		outWrapped = append(outWrapped, w...)
+	}
+
+	end := len(out)
+	start := max(0, end-newRows)
+	if absCursor < start {
+		start = absCursor
+		end = min(len(out), start+newRows)
+	}
+
+	lines = make([][]Cell, newRows)
+	linesWrapped = make([]bool, newRows)
+	for r := 0; r < newRows; r++ {
+		if start+r < end {
+			lines[r] = out[start+r]
+			linesWrapped[r] = outWrapped[start+r]
+		} else {
+			lines[r] = make([]Cell, newCols)
+			for c := range lines[r] {
+				lines[r][c] = EmptyCell()
+			}
+		}
+	}
+	newSB, newSBWrapped = out[:start], outWrapped[:start]
+	if len(newSB) > maxHistory {
+		newSB = newSB[len(newSB)-maxHistory:]
+		newSBWrapped = newSBWrapped[len(newSBWrapped)-maxHistory:]
+	}
+	newY = absCursor - start
+	return newSB, newSBWrapped, lines, linesWrapped, min(newX, newCols-1), newY
 }
 
 func isUTF8Prefix(p []byte) bool {

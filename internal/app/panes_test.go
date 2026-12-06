@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/Kouroxsh/Terrat/internal/autosuggest"
 	"github.com/Kouroxsh/Terrat/internal/config"
@@ -143,5 +144,28 @@ func TestBackgroundTabPanesFollowWindowResize(t *testing.T) {
 	a.relayout()
 	if bg.rows <= oldRows || bg.Term.Rows() != bg.rows {
 		t.Fatalf("background pane not resized: %d -> %d", oldRows, bg.rows)
+	}
+}
+
+func TestExitInSplitPaneClosesIt(t *testing.T) {
+	a := newHeadlessApp(t, 1200, 700)
+	first := a.activePane()
+	second := a.splitOrFail(t, SplitVertical)
+	time.Sleep(300 * time.Millisecond)
+	writePTY(second.PTY, []byte("exit\r"))
+	select {
+	case id := <-a.tabExitNotifyCh:
+		if id != second.ID {
+			t.Fatalf("exit notification for %d, want %d", id, second.ID)
+		}
+		a.closePane(a.paneByID[id])
+	case <-time.After(5 * time.Second):
+		t.Fatal("no exit notification after typing exit")
+	}
+	if len(a.paneByID) != 1 || a.activePane() != first {
+		t.Fatal("expected only the first pane, focused")
+	}
+	if x, y, _ := first.Term.Cursor(); y >= first.rows || x >= first.cols {
+		t.Fatalf("cursor (%d,%d) outside %dx%d", x, y, first.cols, first.rows)
 	}
 }
