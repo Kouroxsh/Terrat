@@ -71,7 +71,7 @@ CJK characters and emoji take two cells. Combining marks and the ZWNJ take zero.
 
 ### Themes
 
-`Ctrl+,` or `Ctrl+Shift+P` opens Preferences: Tokyo Night, Catppuccin Mocha, Minecraft (with blocky titlebar buttons), Tokyo Day, and Solarized Light. Auto follows your desktop theme when it can tell what that is.
+`Ctrl+,` or `Ctrl+Shift+P` opens Preferences: Terrat, Terrat Light, Tokyo Night, Catppuccin Mocha, Minecraft (with blocky titlebar buttons), Tokyo Day, and Solarized Light. Auto, the default, picks Terrat or Terrat Light to match your desktop when it can tell which one it uses.
 
 ### Mouse and keyboard
 
@@ -141,7 +141,7 @@ terrat [flags] [-e command [args...]]
 | `-v`, `-version` | Print version information and exit | `false` |
 | `-title <string>` | Set initial window title | `TerraTerminal` |
 | `-font-size <float>` | Override font size in points | *(config)* |
-| `-theme <string>` | Color theme (`tokyo-night`, `catppuccin-mocha`, `minecraft`, `tokyo-day`, `solarized-light`) | *(config)* |
+| `-theme <string>` | Color theme (`terrat`, `terrat-light`, `tokyo-night`, `catppuccin-mocha`, `minecraft`, `tokyo-day`, `solarized-light`) | *(config)* |
 | `-shell <path>` | Override default shell binary (e.g. `bash`, `zsh`) | *(system)* |
 | `-e <cmd...>` | Execute a custom command directly instead of the default shell | &mdash; |
 

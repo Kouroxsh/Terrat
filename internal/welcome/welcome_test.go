@@ -36,7 +36,7 @@ func TestFlow(t *testing.T) {
 	if !w.Done() || !got {
 		t.Fatal("welcome did not finish")
 	}
-	if res.Theme != "tokyo-night" || res.FontSize != 14 || res.Opacity != 0.90 {
+	if res.Theme != "terrat" || res.FontSize != 14 || res.Opacity != 0.90 {
 		t.Fatalf("result = %+v", res)
 	}
 }

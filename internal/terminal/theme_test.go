@@ -19,21 +19,28 @@ func TestThemeResolution(t *testing.T) {
 		t.Fatalf("expected solarized-light, got %s", th.ID)
 	}
 
-	if th := ResolveTheme("auto", true); th.ID != "tokyo-night" {
-		t.Fatalf("expected auto dark to resolve to tokyo-night, got %s", th.ID)
+	if th := ResolveTheme("terrat", false); th.ID != "terrat" {
+		t.Fatalf("expected terrat, got %s", th.ID)
 	}
-	if th := ResolveTheme("auto", false); th.ID != "tokyo-day" {
-		t.Fatalf("expected auto light to resolve to tokyo-day, got %s", th.ID)
+	if th := ResolveTheme("terrat-light", true); th.ID != "terrat-light" {
+		t.Fatalf("expected terrat-light, got %s", th.ID)
 	}
-	if th := ResolveTheme("", true); th.ID != "tokyo-night" {
-		t.Fatalf("expected empty pref to resolve to tokyo-night on dark, got %s", th.ID)
+
+	if th := ResolveTheme("auto", true); th.ID != "terrat" {
+		t.Fatalf("expected auto dark to resolve to terrat, got %s", th.ID)
+	}
+	if th := ResolveTheme("auto", false); th.ID != "terrat-light" {
+		t.Fatalf("expected auto light to resolve to terrat-light, got %s", th.ID)
+	}
+	if th := ResolveTheme("", true); th.ID != "terrat" {
+		t.Fatalf("expected empty pref to resolve to terrat on dark, got %s", th.ID)
 	}
 }
 
 func TestTerminalSetTheme(t *testing.T) {
 	term := New(80, 24)
-	if term.Theme().ID != "tokyo-night" {
-		t.Fatalf("expected default tokyo-night, got %s", term.Theme().ID)
+	if term.Theme().ID != "terrat" {
+		t.Fatalf("expected default terrat, got %s", term.Theme().ID)
 	}
 
 	term.SetTheme(ThemeCatppuccinMocha)
