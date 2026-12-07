@@ -51,6 +51,10 @@ func getSettingsItems(appConfig *config.Config, isSearchOpen bool) []render.Pref
 	switch appConfig.Theme {
 	case "auto":
 		themeDisplay = "Auto"
+	case "terrat":
+		themeDisplay = "Terrat"
+	case "terrat-light":
+		themeDisplay = "Terrat Light"
 	case "tokyo-night":
 		themeDisplay = "Tokyo Night"
 	case "catppuccin-mocha":

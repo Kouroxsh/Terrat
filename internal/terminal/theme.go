@@ -21,6 +21,57 @@ type Theme struct {
 	ANSI        [16]Color
 }
 
+// ThemeTerrat is the brand theme: flat ink and paper with one lime
+// accent for the cursor and the selection.
+var ThemeTerrat = &Theme{
+	ID:          "terrat",
+	Name:        "Terrat",
+	Category:    "Dark",
+	IsDark:      true,
+	BG:          Color(0x111318),
+	FG:          Color(0xe4e5e8),
+	HeaderBG:    Color(0x111318),
+	HeaderLine:  Color(0x22252c),
+	Border:      Color(0x2c2f37),
+	Cursor:      Color(0xe8ff47),
+	SelectionBG: Color(0xe8ff47),
+	SelectionFG: Color(0x111318),
+	BadgeText:   Color(0xe8ff47),
+	MutedText:   Color(0x7d818b),
+	CloseDot:    Color(0xff6b5e),
+	MinDot:      Color(0xf2d15c),
+	MaxDot:      Color(0xc6e84a),
+	ANSI: [16]Color{
+		0x1c1e24, 0xff6b5e, 0xb5d63c, 0xf2d15c, 0x6fa8ff, 0xd98ad0, 0x5fd4c4, 0xc9cbd1,
+		0x5a5e68, 0xff8a7f, 0xe8ff47, 0xffe27a, 0x93bfff, 0xe9a8e1, 0x86e3d6, 0xf2f3f5,
+	},
+}
+
+// ThemeTerratLight is the brand theme on paper, with an ink cursor.
+var ThemeTerratLight = &Theme{
+	ID:          "terrat-light",
+	Name:        "Terrat Light",
+	Category:    "Light",
+	IsDark:      false,
+	BG:          Color(0xf2f3f5),
+	FG:          Color(0x111318),
+	HeaderBG:    Color(0xf2f3f5),
+	HeaderLine:  Color(0xdcdee2),
+	Border:      Color(0xc9ccd2),
+	Cursor:      Color(0x111318),
+	SelectionBG: Color(0xe8ff47),
+	SelectionFG: Color(0x111318),
+	BadgeText:   Color(0x111318),
+	MutedText:   Color(0x6b6f78),
+	CloseDot:    Color(0xc8372d),
+	MinDot:      Color(0x8a6a00),
+	MaxDot:      Color(0x4f7a12),
+	ANSI: [16]Color{
+		0xdcdee2, 0xc8372d, 0x4f7a12, 0x8a6a00, 0x2a5fc4, 0xa23d8f, 0x147a70, 0x3a3d45,
+		0x9a9ea8, 0xe04a3f, 0x5f8f16, 0xa07c00, 0x3a72d8, 0xb84fa3, 0x1a8f84, 0x111318,
+	},
+}
+
 var ThemeTokyoNight = &Theme{
 	ID:          "tokyo-night",
 	Name:        "Tokyo Night",
@@ -143,7 +194,7 @@ var ThemeMinecraft = &Theme{
 
 func IsValidThemePreference(pref string) bool {
 	switch pref {
-	case "auto", "tokyo-night", "catppuccin-mocha", "minecraft", "tokyo-day", "solarized-light":
+	case "auto", "terrat", "terrat-light", "tokyo-night", "catppuccin-mocha", "minecraft", "tokyo-day", "solarized-light":
 		return true
 	}
 	return false
@@ -151,6 +202,10 @@ func IsValidThemePreference(pref string) bool {
 
 func ResolveTheme(pref string, isSystemDark bool) *Theme {
 	switch pref {
+	case "terrat":
+		return ThemeTerrat
+	case "terrat-light":
+		return ThemeTerratLight
 	case "tokyo-night":
 		return ThemeTokyoNight
 	case "catppuccin-mocha":
@@ -163,8 +218,8 @@ func ResolveTheme(pref string, isSystemDark bool) *Theme {
 		return ThemeSolarizedLight
 	default:
 		if isSystemDark {
-			return ThemeTokyoNight
+			return ThemeTerrat
 		}
-		return ThemeTokyoDay
+		return ThemeTerratLight
 	}
 }

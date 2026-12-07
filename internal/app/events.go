@@ -112,7 +112,7 @@ func (a *App) executeSettingsAction(item render.PrefOption, isSecondaryAction bo
 			a.scrollToActiveMatch()
 		}
 	case "theme":
-		themesList := []string{"tokyo-night", "catppuccin-mocha", "minecraft", "tokyo-day", "solarized-light", "auto"}
+		themesList := []string{"terrat", "terrat-light", "tokyo-night", "catppuccin-mocha", "minecraft", "tokyo-day", "solarized-light", "auto"}
 		curIdx := 0
 		for i, thID := range themesList {
 			if thID == a.config.Theme {

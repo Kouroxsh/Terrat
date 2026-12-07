@@ -2,6 +2,8 @@ package render
 
 import (
 	"fmt"
+	"math"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/Kouroxsh/Terrat/internal/terminal"
@@ -344,7 +346,6 @@ func (c *Canvas) RenderChrome(th *terminal.Theme, hudInfo string, tabs []TabInfo
 	headerBGPixel := th.HeaderBG.ToPixel()
 	headerLinePixel := th.HeaderLine.ToPixel()
 	closeDotPixel := th.CloseDot.ToPixel()
-	badgeTextPixel := th.BadgeText.ToPixel()
 	mutedTextPixel := th.MutedText.ToPixel()
 
 	isMC := (th.ID == "minecraft")
@@ -382,7 +383,13 @@ func (c *Canvas) RenderChrome(th *terminal.Theme, hudInfo string, tabs []TabInfo
 		tabW = 75
 	}
 
+	if !isMC {
+		curXTab = c.renderFlatTabs(th, tabs, availTabWidth)
+	}
 	for i, tab := range tabs {
+		if !isMC {
+			break
+		}
 		tStartX := curXTab
 		tEndX := curXTab + tabW
 
@@ -399,20 +406,15 @@ func (c *Canvas) RenderChrome(th *terminal.Theme, hudInfo string, tabs []TabInfo
 				DrawRectBorder(c.Pixels, c.Stride, tStartX+1, 3, tabW-2, HeaderHeight-5, 0x0a0c0a)
 				DrawHLine(c.Pixels, c.Stride, tStartX+2, 4, tabW-4, 0x1e221e)
 			}
-		} else {
-			if tab.Active {
-				FillRect(c.Pixels, c.Stride, tStartX, 0, tabW, HeaderHeight, defaultBGPixel)
-				DrawVLine(c.Pixels, c.Stride, tStartX, 0, HeaderHeight, headerLinePixel)
-				DrawVLine(c.Pixels, c.Stride, tEndX-1, 0, HeaderHeight, headerLinePixel)
-			} else {
-				DrawVLine(c.Pixels, c.Stride, tEndX-1, 6, HeaderHeight-12, headerLinePixel)
-			}
 		}
 
-		maxChars := (tabW - 32) / charW
-		disp := fmt.Sprintf("%d: %s", i+1, tab.Title)
-		if tab.Title == "" {
-			disp = fmt.Sprintf("%d: bash", i+1)
+		maxChars := (tabW - 36) / charW
+		disp := ""
+		{
+			disp = fmt.Sprintf("%d: %s", i+1, tab.Title)
+			if tab.Title == "" {
+				disp = fmt.Sprintf("%d: bash", i+1)
+			}
 		}
 		disp = truncateString(disp, maxChars, "…")
 		tTextY := max(0, (HeaderHeight-charH)/2)
@@ -427,15 +429,6 @@ func (c *Canvas) RenderChrome(th *terminal.Theme, hudInfo string, tabs []TabInfo
 				c.fontEngine.DrawStringShadow(c.Pixels, c.Stride, tStartX+10, tTextY, disp, 0x888888, 0x222222, false)
 				c.fontEngine.DrawStringShadow(c.Pixels, c.Stride, closeX, tTextY, "×", 0x555555, 0x151515, false)
 			}
-		} else {
-			tabBGPixel := headerBGPixel
-			tabFGPixel := mutedTextPixel
-			if tab.Active {
-				tabBGPixel = defaultBGPixel
-				tabFGPixel = th.FG.ToPixel()
-			}
-			c.fontEngine.DrawString(c.Pixels, c.Stride, tStartX+10, tTextY, disp, tabFGPixel, tabBGPixel, tab.Active)
-			c.fontEngine.DrawString(c.Pixels, c.Stride, closeX, tTextY, "×", mutedTextPixel, tabBGPixel, false)
 		}
 
 		c.TabHitBoxes = append(c.TabHitBoxes, TabHitBox{
@@ -452,6 +445,9 @@ func (c *Canvas) RenderChrome(th *terminal.Theme, hudInfo string, tabs []TabInfo
 	btnW := 26
 	btnH := 20
 	btnX := curXTab + 6
+	if !isMC {
+		btnX = curXTab + 2
+	}
 	btnY := (HeaderHeight - btnH) / 2
 	plusCharX := btnX + (btnW-charW)/2
 	plusCharY := (HeaderHeight - charH) / 2
@@ -459,8 +455,10 @@ func (c *Canvas) RenderChrome(th *terminal.Theme, hudInfo string, tabs []TabInfo
 		DrawMinecraftButton(c.Pixels, c.Stride, btnX, btnY, btnW, btnH, false)
 		c.fontEngine.DrawStringShadow(c.Pixels, c.Stride, plusCharX, plusCharY, "+", 0x55ff55, 0x153f15, true)
 	} else {
-		DrawRectBorder(c.Pixels, c.Stride, btnX, btnY, btnW, btnH, headerLinePixel)
-		c.fontEngine.DrawString(c.Pixels, c.Stride, plusCharX, plusCharY, "+", th.BadgeText.ToPixel(), headerBGPixel, true)
+		px := btnX + btnW/2 - 5
+		py := HeaderHeight/2 - 5
+		DrawHLine(c.Pixels, c.Stride, px, py+5, 11, mutedTextPixel)
+		DrawVLine(c.Pixels, c.Stride, px+5, py, 11, mutedTextPixel)
 	}
 	c.NewTabHitBox = [4]int{btnX - 2, btnX + btnW + 2, 0, HeaderHeight}
 
@@ -476,33 +474,26 @@ func (c *Canvas) RenderChrome(th *terminal.Theme, hudInfo string, tabs []TabInfo
 		DrawMinecraftBlock(c.Pixels, c.Stride, maxBtnX+12, 11, "emerald")
 		DrawMinecraftBlock(c.Pixels, c.Stride, closeBtnX+12, 11, "redstone")
 	} else {
+		// One 1px line weight and a 10px box for every icon, all in the
+		// muted colour, centred in their 36px slots.
 		midY := HeaderHeight / 2
 		btnFG := mutedTextPixel
+		top := midY - 5
 
-		sliderX := settingsBtnX + 13
-		DrawHLine(c.Pixels, c.Stride, sliderX, midY-3, 10, btnFG)
-		DrawVLine(c.Pixels, c.Stride, sliderX+7, midY-5, 5, btnFG)
-		DrawHLine(c.Pixels, c.Stride, sliderX, midY+3, 10, btnFG)
-		DrawVLine(c.Pixels, c.Stride, sliderX+2, midY+1, 5, btnFG)
+		// settings: two sliders with square knobs
+		sx := settingsBtnX + 12
+		DrawHLine(c.Pixels, c.Stride, sx, midY-3, 12, btnFG)
+		FillRect(c.Pixels, c.Stride, sx+7, midY-5, 3, 5, btnFG)
+		DrawHLine(c.Pixels, c.Stride, sx, midY+3, 12, btnFG)
+		FillRect(c.Pixels, c.Stride, sx+2, midY+1, 3, 5, btnFG)
+
+		// a short divider between the app's button and the window's
+		DrawVLine(c.Pixels, c.Stride, minBtnX, midY-7, 14, headerLinePixel)
 
 		DrawHLine(c.Pixels, c.Stride, minBtnX+13, midY, 10, btnFG)
-		DrawHLine(c.Pixels, c.Stride, minBtnX+13, midY+1, 10, btnFG)
-
-		sqSize := 10
-		sqX := maxBtnX + 13
-		sqY := (HeaderHeight - sqSize) / 2
-		DrawRectBorder(c.Pixels, c.Stride, sqX, sqY, sqSize, sqSize, btnFG)
-
-		crossSize := 9
-		crossX := closeBtnX + 13
-		crossY := (HeaderHeight - crossSize) / 2
-		closeFG := closeDotPixel
-		for i := 0; i < crossSize; i++ {
-			c.setPixel(crossX+i, crossY+i, closeFG)
-			c.setPixel(crossX+i+1, crossY+i, closeFG)
-			c.setPixel(crossX+crossSize-1-i, crossY+i, closeFG)
-			c.setPixel(crossX+crossSize-i, crossY+i, closeFG)
-		}
+		DrawRectBorder(c.Pixels, c.Stride, maxBtnX+13, top, 10, 10, btnFG)
+		c.drawCross(closeBtnX+13, top, 10, btnFG)
+		_ = closeDotPixel
 	}
 
 	if hudInfo == "" {
@@ -514,10 +505,150 @@ func (c *Canvas) RenderChrome(th *terminal.Theme, hudInfo string, tabs []TabInfo
 		if isMC {
 			c.fontEngine.DrawStringShadow(c.Pixels, c.Stride, hudX, titleY, hudInfo, 0x55ffff, 0x153f3f, true)
 		} else {
-			c.fontEngine.DrawString(c.Pixels, c.Stride, hudX, titleY, hudInfo, badgeTextPixel, headerBGPixel, false)
+			c.fontEngine.DrawString(c.Pixels, c.Stride, hudX, titleY, hudInfo, mutedTextPixel, headerBGPixel, false)
 		}
 	}
 
+}
+
+// renderFlatTabs draws the tab strip for every theme but Minecraft and
+// returns the x just past the last tab.
+//
+// Each tab is as wide as its label. The active one sits on a raised,
+// rounded surface with a cursor-coloured block before its label, the mark
+// from the logo; the others are muted, with a faint block. Switching tabs
+// only changes colours, so nothing moves.
+func (c *Canvas) renderFlatTabs(th *terminal.Theme, tabs []TabInfo, avail int) int {
+	charW := c.fontEngine.CharWidth()
+	charH := c.fontEngine.CharHeight()
+	headerBG := th.HeaderBG.ToPixel()
+	fg := th.FG.ToPixel()
+	muted := th.MutedText.ToPixel()
+	surface := mixPixel(headerBG, fg, 0.075)
+	if !th.IsDark {
+		surface = mixPixel(headerBG, fg, 0.06)
+	}
+
+	const (
+		padL   = 10 // edge to the cursor block
+		markW  = 5  // the cursor block
+		markG  = 8  // block to label
+		closeG = 12 // label to the cross
+		closeW = 7
+		padR   = 10
+		gap    = 2
+		tabTop = 5
+	)
+	chrome := padL + markW + markG + closeG + closeW + padR
+	n := max(len(tabs), 1)
+	maxW := min(240, (avail-gap*n)/n)
+	maxChars := max(3, (maxW-chrome)/charW)
+
+	x := 8
+	textY := max(0, (HeaderHeight-charH)/2)
+	midY := HeaderHeight / 2
+	for _, tab := range tabs {
+		label := truncateString(tabLabel(tab.Title), maxChars, "…")
+		w := max(chrome+displayWidth(label)*charW, 84)
+
+		bg, textPix, crossPix := headerBG, muted, mixPixel(headerBG, muted, 0.5)
+		markPix := mixPixel(headerBG, muted, 0.35)
+		if tab.Active {
+			bg, textPix, crossPix, markPix = surface, fg, muted, th.Cursor.ToPixel()
+			c.fillRoundRect(x, tabTop, w, HeaderHeight-tabTop*2, 6, surface)
+		}
+		FillRect(c.Pixels, c.Stride, x+padL, midY-6, markW, 12, markPix)
+		tx := x + padL + markW + markG
+		c.fontEngine.DrawString(c.Pixels, c.Stride, tx, textY, label, textPix, bg, false)
+		cx := x + w - padR - closeW
+		c.drawCross(cx, midY-closeW/2, closeW, crossPix)
+
+		c.TabHitBoxes = append(c.TabHitBoxes, TabHitBox{
+			ID:        tab.ID,
+			StartX:    x,
+			EndX:      x + w,
+			CloseX:    cx - 5,
+			CloseEndX: cx + closeW + 5,
+		})
+		x += w + gap
+	}
+	return x
+}
+
+// fillRoundRect fills a rectangle with corners of radius r, blending the
+// corner edges into what is already there so they come out smooth.
+func (c *Canvas) fillRoundRect(x, y, w, h, r int, pixel uint32) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	r = min(r, w/2, h/2)
+	FillRect(c.Pixels, c.Stride, x+r, y, w-2*r, h, pixel)
+	FillRect(c.Pixels, c.Stride, x, y+r, r, h-2*r, pixel)
+	FillRect(c.Pixels, c.Stride, x+w-r, y+r, r, h-2*r, pixel)
+	rf := float64(r)
+	for dy := 0; dy < r; dy++ {
+		for dx := 0; dx < r; dx++ {
+			// distance from this pixel's centre to the corner circle's centre
+			ddx, ddy := rf-float64(dx)-0.5, rf-float64(dy)-0.5
+			cov := rf + 0.5 - math.Sqrt(ddx*ddx+ddy*ddy)
+			if cov <= 0 {
+				continue
+			}
+			cov = min(cov, 1)
+			c.blendPixel(x+dx, y+dy, pixel, cov)
+			c.blendPixel(x+w-1-dx, y+dy, pixel, cov)
+			c.blendPixel(x+dx, y+h-1-dy, pixel, cov)
+			c.blendPixel(x+w-1-dx, y+h-1-dy, pixel, cov)
+		}
+	}
+}
+
+// blendPixel mixes pixel over what is at (x, y) with coverage a.
+func (c *Canvas) blendPixel(x, y int, pixel uint32, a float64) {
+	if x < 0 || x >= c.Width || y < 0 || y >= c.Height {
+		return
+	}
+	p := y*c.Stride + x*4
+	under := uint32(c.Pixels[p+2])<<16 | uint32(c.Pixels[p+1])<<8 | uint32(c.Pixels[p])
+	c.setPixel(x, y, mixPixel(under, pixel, a))
+}
+
+// tabLabel shortens a shell title like "user@host: ~/src/terrat" to the
+// last folder ("terrat"); other titles are kept as they are.
+func tabLabel(title string) string {
+	if title == "" {
+		return "bash"
+	}
+	i := strings.Index(title, ": ")
+	if i <= 0 || !strings.Contains(title[:i], "@") {
+		return title
+	}
+	path := strings.TrimSpace(title[i+2:])
+	if path == "~" || path == "/" || path == "" {
+		return path
+	}
+	path = strings.TrimSuffix(path, "/")
+	if j := strings.LastIndex(path, "/"); j >= 0 {
+		path = path[j+1:]
+	}
+	return path
+}
+
+// mixPixel blends two 0xRRGGBB pixels; t=0 gives a, t=1 gives b.
+func mixPixel(a, b uint32, t float64) uint32 {
+	ch := func(sh uint) uint32 {
+		x, y := float64((a>>sh)&0xff), float64((b>>sh)&0xff)
+		return uint32(x+(y-x)*t+0.5) << sh
+	}
+	return 0xff000000 | ch(16) | ch(8) | ch(0)
+}
+
+// drawCross draws a size x size "×" with 1px diagonal strokes.
+func (c *Canvas) drawCross(x, y, size int, pixel uint32) {
+	for i := 0; i < size; i++ {
+		c.setPixel(x+i, y+i, pixel)
+		c.setPixel(x+size-1-i, y+i, pixel)
+	}
 }
 
 // RenderPane draws one terminal grid into the view's rectangle.

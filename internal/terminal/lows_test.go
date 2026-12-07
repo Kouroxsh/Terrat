@@ -81,8 +81,8 @@ func TestLowThemeRemapByKind(t *testing.T) {
 	term := New(80, 24)
 	_, _ = term.Write([]byte("\x1b[31mA\x1b[38;2;10;20;30mB\x1b[38;5;200mC"))
 	fgA := term.GetCell(0, 0).FG
-	if fgA != ThemeTokyoNight.ANSI[1] {
-		t.Fatalf("ANSI red = %06x, want tokyo-night ANSI[1] %06x", uint32(fgA), uint32(ThemeTokyoNight.ANSI[1]))
+	if fgA != ThemeTerrat.ANSI[1] {
+		t.Fatalf("ANSI red = %06x, want terrat ANSI[1] %06x", uint32(fgA), uint32(ThemeTerrat.ANSI[1]))
 	}
 	term.SetTheme(ThemeCatppuccinMocha)
 	if got := term.GetCell(0, 0).FG; got != ThemeCatppuccinMocha.ANSI[1] {

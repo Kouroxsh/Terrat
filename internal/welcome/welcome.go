@@ -46,7 +46,7 @@ const (
 	stepsCount = 3
 )
 
-var themeOptions = []string{"auto", "tokyo-night", "catppuccin-mocha", "tokyo-day", "solarized-light", "minecraft"}
+var themeOptions = []string{"auto", "terrat", "terrat-light", "tokyo-night", "catppuccin-mocha", "tokyo-day", "solarized-light", "minecraft"}
 
 // palette is the set of colours the setup screens are drawn with; it is
 // eased from one theme to the next.
@@ -766,33 +766,21 @@ func (w *Welcome) drawWindowButtons(s *surface, pal palette, a float64, settings
 	c := pal.bg.mix(pal.muted, a)
 	line := func(x, y, ww, hh float64) { w.p.rrect(s, rect{x, y, ww, hh}, 0, c, 1) }
 	if settings {
-		sx := W - 36*4 + 13
-		line(sx, mid-3, 10, 1)
-		line(sx+7, mid-5, 1, 5)
-		line(sx, mid+3, 10, 1)
-		line(sx+2, mid+1, 1, 5)
+		sx := W - 36*4 + 12
+		line(sx, mid-3, 12, 1)
+		line(sx+7, mid-5, 3, 5)
+		line(sx, mid+3, 12, 1)
+		line(sx+2, mid+1, 3, 5)
+		div := pal.bg.mix(pal.border, a)
+		w.p.rrect(s, rect{W - 36*3, mid - 7, 1, 14}, 0, div, 1)
 	}
-	mx := W - 36*3 + 13
-	line(mx, mid, 10, 2)
-	qx := W - 36*2 + 13
-	qy := float64((headerH - 10) / 2)
-	w.p.ring(s, rect{qx, qy, 10, 10}, 0, 1, c, 1)
-	cc := pal.bg.mix(pal.closeDot, a)
+	top := mid - 5
+	line(W-36*3+13, mid, 10, 1)
+	w.p.ring(s, rect{W - 36*2 + 13, top, 10, 10}, 0, 1, c, 1)
+	// the close cross: 1px diagonals, like the terminal's
 	cx := W - 36 + 13
-	cy := float64((headerH - 9) / 2)
-	p := w.p
-	if p.begin(s, rect{cx - 1, cy - 1, 12, 12}) {
-		// two strokes of the close cross, 2px wide like the terminal's
-		p.moveTo(cx, cy)
-		p.lineTo(cx+2, cy)
-		p.lineTo(cx+11, cy+9)
-		p.lineTo(cx+9, cy+9)
-		p.ras.ClosePath()
-		p.moveTo(cx+9, cy)
-		p.lineTo(cx+11, cy)
-		p.lineTo(cx+2, cy+9)
-		p.lineTo(cx, cy+9)
-		p.ras.ClosePath()
-		p.finish(s, cc, 1)
+	for i := 0.0; i < 10; i++ {
+		line(cx+i, top+i, 1, 1)
+		line(cx+9-i, top+i, 1, 1)
 	}
 }

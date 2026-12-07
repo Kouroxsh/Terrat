@@ -95,7 +95,7 @@ const Panes = () => (
 const MORE: [string, string][] = [
   ['Search the scrollback', 'Ctrl+Shift+F searches all of it, not just the screen. Enter and Shift+Enter jump between matches.'],
   ['Safe paste', 'Paste is bracketed, and escape sequences and bidi override characters are stripped before they reach the shell.'],
-  ['Five themes', 'Tokyo Night, Catppuccin Mocha, Minecraft, Tokyo Day and Solarized Light, or follow the desktop.'],
+  ['Seven themes', 'Terrat and Terrat Light, which follow the desktop by default, plus Tokyo Night, Catppuccin Mocha, Minecraft, Tokyo Day and Solarized Light.'],
   ['Persian and Arabic', 'Letters are joined and shaped with a bundled font, and wide characters take two cells so the cursor stays put.'],
   ['Clickable links', 'Hold Ctrl over a URL and click to open it in your default browser.'],
   ['International keyboards', 'Dead keys and AltGr work: on us-intl, ´ then e gives é and AltGr+5 gives €.'],

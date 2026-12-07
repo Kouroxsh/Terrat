@@ -60,7 +60,7 @@ func main() {
 	versionFlag := fs.Bool("version", false, "Print version and exit")
 	titleFlag := fs.String("title", app.AppName, "Set initial window title")
 	fontSizeFlag := fs.Float64("font-size", 0.0, "Font size in points (defaults to config)")
-	themeFlag := fs.String("theme", "", "Color theme override (tokyo-night, catppuccin-mocha, minecraft, tokyo-day, solarized-light)")
+	themeFlag := fs.String("theme", "", "Color theme override (terrat, terrat-light, tokyo-night, catppuccin-mocha, minecraft, tokyo-day, solarized-light)")
 	shellFlag := fs.String("shell", "", "Default shell override (e.g., bash, zsh)")
 	welcomeFlag := fs.Bool("welcome", false, "Show the first-run welcome again")
 

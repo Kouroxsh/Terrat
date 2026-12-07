@@ -105,7 +105,7 @@ func New(cols, rows int) *Terminal {
 	if rows <= 0 {
 		rows = 24
 	}
-	th := ThemeTokyoNight
+	th := ThemeTerrat
 	t := &Terminal{
 		cols:          cols,
 		rows:          rows,
@@ -566,7 +566,7 @@ func (t *Terminal) Theme() *Theme {
 
 func (t *Terminal) ThemeLocked() *Theme {
 	if t.theme == nil {
-		return ThemeTokyoNight
+		return ThemeTerrat
 	}
 	return t.theme
 }
