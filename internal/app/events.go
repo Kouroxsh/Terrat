@@ -83,8 +83,31 @@ func (a *App) sendMouseEventTo(p *Pane, r Rect, btn int, press bool, pixelX, pix
 	return false
 }
 
+func (a *App) toggleRewind() {
+	a.setRewind(!a.config.Rewind)
+	if err := config.Save(a.config); err != nil {
+		a.setRewind(false)
+		a.showNotice("Rewind off here. Could not save preference")
+	} else if a.config.Rewind {
+		a.showNotice("Rewind on: visible secrets can be captured")
+	} else {
+		a.showNotice("Rewind off and cleared in this window")
+	}
+}
+
 func (a *App) executeSettingsAction(item render.PrefOption, isSecondaryAction bool) {
 	switch item.ID {
+	case "rewind":
+		a.toggleRewind()
+	case "layout":
+		a.config.RestoreLayout = !a.config.RestoreLayout
+		if a.config.RestoreLayout {
+			a.saveLayout()
+		}
+		_ = config.Save(a.config)
+	case "confirm_prod":
+		a.config.ConfirmProdPaste = !a.config.ConfirmProdPaste
+		_ = config.Save(a.config)
 	case "diagnostics":
 		a.config.Diagnostics = !a.config.Diagnostics
 		_ = config.Save(a.config)
@@ -163,6 +186,9 @@ func (a *App) executeSettingsAction(item render.PrefOption, isSecondaryAction bo
 
 func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEventCh <-chan platform.Event) bool {
 	if _, isClose := ev.(platform.CloseRequestEvent); isClose {
+		if a.config != nil {
+			a.saveLayout()
+		}
 		return true
 	}
 	if a.welcome != nil {
@@ -172,6 +198,40 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 	}
 	if a.activePane() == nil {
 		return false
+	}
+	if a.config != nil && a.config.Rewind {
+		if key, ok := ev.(platform.KeyPressEvent); ok && key.KeySym == 0xffff && key.State&(platform.ModCtrl|platform.ModShift|platform.ModAlt) == platform.ModCtrl|platform.ModShift {
+			a.toggleRewind()
+			return false
+		}
+		if a.review != nil {
+			a.syncErase(a.activePane())
+		}
+	}
+	if a.review != nil && a.reviewEvent(ev) {
+		return false
+	}
+	if a.pendingPaste != "" {
+		switch e := ev.(type) {
+		case platform.KeyPressEvent:
+			if e.KeySym >= 0xffe1 && e.KeySym <= 0xffee {
+				return false
+			}
+			text := a.pendingPaste
+			a.pendingPaste = ""
+			if (e.KeySym == 0xff0d || e.KeySym == 0xff8d) && a.activePane().PTY.ForegroundSSH() == a.pasteHost {
+				a.currentInputBuffer = ""
+				a.doWritePastedText(text)
+			}
+			a.triggerRedraw()
+			return false
+		case platform.ButtonPressEvent, platform.FocusOutEvent:
+			a.pendingPaste = ""
+			a.triggerRedraw()
+			return false
+		case platform.PasteNotifyEvent, platform.ButtonReleaseEvent, platform.MotionNotifyEvent:
+			return false
+		}
 	}
 	activeTerm := a.activePane().Term
 	activePTY := a.activePane().PTY
@@ -363,8 +423,8 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 
 				if px >= modalX && px < modalX+modalW && py >= modalY && py < modalY+modalH {
 					optStartY := modalY + headerH + 4
-					if py >= optStartY && py < optStartY+len(items)*rowH {
-						clickedIdx := (py - optStartY) / rowH
+					if py >= optStartY && py < optStartY+a.canvas.PrefCount*rowH {
+						clickedIdx := a.canvas.PrefStart + (py-optStartY)/rowH
 						if clickedIdx >= 0 && clickedIdx < len(items) {
 							a.prefIndex = clickedIdx
 							a.executeSettingsAction(items[clickedIdx], false)
@@ -661,6 +721,29 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 		data := string(e.Bytes)
 		action := e.Action
 
+		if !a.isPrefOpen && !a.isSearchOpen && e.State&(platform.ModCtrl|platform.ModShift|platform.ModAlt) == platform.ModCtrl|platform.ModShift {
+			switch keysym {
+			case 'r', 'R':
+				a.openReview(false)
+				return false
+			case 'g', 'G':
+				a.openReview(true)
+				return false
+			case 'y', 'Y':
+				if !a.config.Rewind {
+					a.showNotice("Enable Rewind in Preferences")
+					return false
+				}
+				_, output := activeTerm.Outputs()
+				if output != "" {
+					a.win.SetClipboard(output)
+					a.showNotice("Copied last output")
+				} else {
+					a.showNotice("No captured output")
+				}
+				return false
+			}
+		}
 		if action == platform.ActionPreferences {
 			a.isPrefOpen = !a.isPrefOpen
 			if a.isPrefOpen {
@@ -702,8 +785,11 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 			case 0xff1b, 'q', 'Q':
 				a.isPrefOpen = false
 				a.triggerRedraw()
-			case '1', '2', '3', '4', '5', '6', '7', '8':
+			case '1', '2', '3', '4', '5', '6', '7', '8', '9', '0':
 				idx := int(keysym - '1')
+				if keysym == '0' {
+					idx = 9
+				}
 				if idx >= 0 && idx < len(items) {
 					a.prefIndex = idx
 					a.executeSettingsAction(items[a.prefIndex], false)
@@ -942,6 +1028,8 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 							}
 
 							if keysym == 0xff0d || keysym == 0xff8d {
+								a.capture(a.activePane(), time.Now(), true)
+								activeTerm.MarkCommand()
 								trimmedCmd := strings.TrimSpace(a.currentInputBuffer)
 								if len(trimmedCmd) >= 2 {
 									a.suggestEngine.Add(trimmedCmd)

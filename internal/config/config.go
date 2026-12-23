@@ -9,7 +9,16 @@ import (
 	"github.com/Kouroxsh/Terrat/internal/terminal"
 )
 
+type HostStyle struct {
+	Environment string `json:"environment"`
+	Color       string `json:"color,omitempty"`
+}
 type Config struct {
+	Rewind           bool                 `json:"rewind"`
+	RestoreLayout    bool                 `json:"restore_layout"`
+	ConfirmProdPaste bool                 `json:"confirm_prod_paste"`
+	SSHHosts         map[string]HostStyle `json:"ssh_hosts,omitempty"`
+
 	Shell          string  `json:"shell"`
 	DefaultShell   string  `json:"default_shell,omitempty"`
 	Theme          string  `json:"theme"`
@@ -27,14 +36,16 @@ type Config struct {
 
 func DefaultConfig() *Config {
 	return &Config{
-		Shell:          "",
-		Theme:          "auto",
-		FontSize:       13.0,
-		Opacity:        0.95,
-		GhostText:      true,
-		Diagnostics:    true,
-		SanitizePaste:  true,
-		BracketedPaste: true,
+		Rewind:           false,
+		ConfirmProdPaste: true,
+		Shell:            "",
+		Theme:            "auto",
+		FontSize:         13.0,
+		Opacity:          0.95,
+		GhostText:        true,
+		Diagnostics:      true,
+		SanitizePaste:    true,
+		BracketedPaste:   true,
 	}
 }
 
@@ -100,6 +111,11 @@ func Load() *Config {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		backupCorruptConfig(path)
 		return cfg
+	}
+	for key, target := range map[string]any{"rewind": &cfg.Rewind, "restore_layout": &cfg.RestoreLayout, "confirm_prod_paste": &cfg.ConfirmProdPaste, "ssh_hosts": &cfg.SSHHosts} {
+		if v, ok := raw[key]; ok {
+			_ = json.Unmarshal(v, target)
+		}
 	}
 	var str string
 	var num float64

@@ -17,10 +17,14 @@ type tabTitleMsg struct {
 // Pane is one shell session: a PTY, the terminal it draws into, and the
 // goroutines that connect them.
 type Pane struct {
-	ID    int
-	Title string
-	Term  *terminal.Terminal
-	PTY   *pty.TerminalPTY
+	history    timeline
+	eraseEpoch uint64
+	remote     remote
+	badge      Rect
+	ID         int
+	Title      string
+	Term       *terminal.Terminal
+	PTY        *pty.TerminalPTY
 	// cols and rows are the size the terminal and PTY were last set to.
 	cols, rows int
 	ctx        context.Context

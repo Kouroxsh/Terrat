@@ -76,6 +76,9 @@ func (t *Tab) Title() string {
 	if t.focused == nil {
 		return ""
 	}
+	if t.focused.remote.dest != "" {
+		return t.focused.remote.label
+	}
 	return t.focused.Title
 }
 

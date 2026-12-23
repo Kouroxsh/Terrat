@@ -23,7 +23,10 @@ const (
 )
 
 type Terminal struct {
-	mu sync.RWMutex
+	output      outputHistory
+	trackOutput bool
+	eraseEpoch  uint64
+	mu          sync.RWMutex
 
 	cols int
 	rows int
@@ -831,6 +834,9 @@ func (t *Terminal) Resize(newCols, newRows int) {
 		return
 	}
 
+	if t.output.pending && !t.isAlt {
+		t.finishOutput(t.cursorY)
+	}
 	// The main screen's cursor is the live one, or the one saved when an
 	// alt-screen program started.
 	mainX, mainY := t.cursorX, t.cursorY
@@ -1372,6 +1378,9 @@ func (t *Terminal) scrollUp(count int) {
 	for c := 0; c < count; c++ {
 		recycled := grid[t.scrollTop]
 		if t.scrollTop == 0 && !t.isAlt && t.maxHistory > 0 {
+			if t.output.pending {
+				t.output.start--
+			}
 			enteringWrapped := wrapped[0]
 			if len(t.scrollback) == t.maxHistory {
 				recycled = t.scrollback[0]
@@ -1639,6 +1648,8 @@ func (t *Terminal) executeCSI(cmd rune) {
 				wrapped[r] = false
 			}
 		case 3:
+			t.output = outputHistory{}
+			t.eraseEpoch++
 			t.scrollback = nil
 			t.scrollbackWrapped = nil
 			t.historyStore = nil
@@ -1977,6 +1988,10 @@ func (t *Terminal) executeOSC() {
 	parts := strings.SplitN(content, ";", 2)
 	if len(parts) == 2 {
 		cmd := parts[0]
+		if cmd == "133" {
+			t.outputMarker(parts[1])
+			return
+		}
 		val := parts[1]
 		if cmd == "0" || cmd == "2" {
 			var sb strings.Builder

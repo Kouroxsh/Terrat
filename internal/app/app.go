@@ -29,6 +29,11 @@ const (
 )
 
 type App struct {
+	review       *review
+	savedLayout  string
+	pendingPaste string
+	pasteHost    string
+
 	config       *config.Config
 	win          *platform.Window
 	canvas       *render.Canvas
@@ -172,11 +177,12 @@ func NewApp(cfg *config.Config, initialTitle string, customCmd []string) (*App, 
 		cancel:           cancel,
 	}
 
-	if err := app.openTab("", customCmd...); err != nil {
-		app.Close()
-		return nil, fmt.Errorf("starting shell PTY: %w", err)
+	if !app.restoreLayout() {
+		if err := app.openTab("", customCmd...); err != nil {
+			app.Close()
+			return nil, fmt.Errorf("starting shell PTY: %w", err)
+		}
 	}
-
 	win.AppCursorFunc = app.isAppCursor
 	win.AltScreenFunc = app.isAltScreen
 
@@ -227,6 +233,7 @@ func (a *App) createPane(r Rect, dir string, cmd ...string) (*Pane, error) {
 	if err != nil {
 		return nil, err
 	}
+	p.Term.SetOutputTracking(a.config != nil && a.config.Rewind)
 	a.nextPaneID++
 	a.paneByID[p.ID] = p
 	return p, nil
@@ -270,7 +277,7 @@ func (a *App) activeRect() Rect {
 func (a *App) relayout() {
 	area := a.contentRect()
 	for _, t := range a.tabs {
-		rects, gaps := layout(t.root, area, a.charW, a.charH)
+		rects, gaps := a.paneLayout(t, area)
 		for p, r := range rects {
 			cols, rows := cellsOf(r, a.charW, a.charH)
 			if cols != p.cols || rows != p.rows {
@@ -302,7 +309,7 @@ func (a *App) syncActiveGeometry() {
 // paneView is where the renderer draws p. A lone pane keeps the classic
 // full-window look; split panes get their scrollbar beside their own grid.
 func (a *App) paneView(p *Pane, focused bool) render.PaneView {
-	if len(a.rects) <= 1 {
+	if len(a.rects) <= 1 && p.remote.dest == "" {
 		v := a.canvas.FullPaneView()
 		v.Focused = focused
 		return v
@@ -376,7 +383,7 @@ func (a *App) switchTab(idx int) {
 	a.activeTabIdx = idx
 	t := a.tabs[idx]
 	t.HasBell = false
-	a.rects, a.gaps = layout(t.root, a.contentRect(), a.charW, a.charH)
+	a.rects, a.gaps = a.paneLayout(t, a.contentRect())
 	a.focusPane(t.focused)
 }
 
@@ -387,6 +394,8 @@ func (a *App) focusPane(p *Pane) {
 	if t == nil {
 		return
 	}
+	a.review = nil
+	a.pendingPaste = ""
 	t.focused = p
 	a.isSelecting = false
 	a.isDraggingScrollbar = false
@@ -714,6 +723,10 @@ func (a *App) composeScreen(cursorBlink bool) bool {
 	}
 
 	a.canvas.RenderChrome(th, hud, tabInfos)
+	if a.review != nil {
+		a.renderReview()
+		return true
+	}
 	panes := t.panes()
 	for _, p := range panes {
 		if p != focused {
@@ -729,7 +742,14 @@ func (a *App) composeScreen(cursorBlink bool) bool {
 		a.canvas.RenderDividers(th, gaps, focusedView)
 	}
 	a.canvas.RenderPane(activeTerm, focusedView, cursorBlink, a.searchMatches, a.activeSearchIdx, a.hoveredURL, a.activeGhostText, a.activeDiag)
+	for _, pane := range panes {
+		a.paintRemote(pane)
+	}
 	a.canvas.RenderBorder(th)
+	if a.pendingPaste != "" {
+		a.canvas.HostBadge(4, render.HeaderHeight, int(a.currentWidth)-8, a.charH+6, "Paste multiple lines? Enter confirms, Esc cancels    "+a.pasteHost, 0xffbc56)
+		return true
+	}
 
 	if a.isSearchOpen {
 		matchCount := 0
@@ -798,6 +818,19 @@ func (a *App) handlePastedData(pastedBytes []byte) {
 		return
 	}
 
+	if a.config.ConfirmProdPaste && strings.ContainsAny(text, "\r\n") {
+		dest := p.PTY.ForegroundSSH()
+		if p.remote.prod && dest != p.remote.dest {
+			a.showNotice("SSH target changed. Paste cancelled")
+			return
+		}
+		if classifySSH(dest, a.config.SSHHosts).prod {
+			a.pendingPaste = text
+			a.pasteHost = dest
+			a.triggerRedraw()
+			return
+		}
+	}
 	activeTerm := p.Term
 	activePTY := p.PTY
 	if !activePTY.IsForegroundShell() || a.isPasswordPrompt(activeTerm) || strings.Contains(text, "\n") {
@@ -858,6 +891,9 @@ func (a *App) ExitCode() int {
 
 func (a *App) Close() {
 	a.closeOnce.Do(func() {
+		if a.config != nil {
+			a.saveLayout()
+		}
 		if a.cancel != nil {
 			a.cancel()
 		}
@@ -893,6 +929,11 @@ func (a *App) Run() error {
 	cursorTicker := time.NewTicker(500 * time.Millisecond)
 	defer cursorTicker.Stop()
 	cursorBlink := true
+	sample := time.NewTicker(80 * time.Millisecond)
+	defer sample.Stop()
+	save := time.NewTicker(3 * time.Second)
+	defer save.Stop()
+	a.refreshHosts()
 
 	var autoScrollTicker *time.Ticker
 	defer func() {
@@ -963,6 +1004,7 @@ func (a *App) Run() error {
 					if p == nil {
 						return
 					}
+					a.capture(p, time.Now(), false)
 					t := a.paneTab[p]
 					if t == a.activeTab() {
 						redrawNeeded = true
@@ -1011,7 +1053,18 @@ func (a *App) Run() error {
 				}
 				continue
 
+			case now := <-sample.C:
+				for _, p := range a.paneByID {
+					if p.history.dirty {
+						a.capture(p, now, false)
+					}
+				}
+				continue
+			case <-save.C:
+				a.saveLayout()
+				continue
 			case <-cursorTicker.C:
+				a.refreshHosts()
 				cursorBlink = !cursorBlink
 				a.triggerRedraw()
 				continue

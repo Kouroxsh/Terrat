@@ -203,9 +203,10 @@ type Canvas struct {
 	arabicRuns       []arabicVisualRun
 	searchHighlights []byte
 
-	TabHitBoxes  []TabHitBox
-	NewTabHitBox [4]int
-	PrefModalBox [5]int
+	TabHitBoxes          []TabHitBox
+	NewTabHitBox         [4]int
+	PrefModalBox         [5]int
+	PrefStart, PrefCount int
 }
 
 func NewCanvas(fe *FontEngine) *Canvas {
@@ -1155,7 +1156,7 @@ func (c *Canvas) RenderPreferencesModal(th *terminal.Theme, selectedIdx int, opt
 		}
 		headerH := 40
 		footerH := 36
-		modalH = headerH + len(options)*rowH + footerH
+		modalH = headerH + 4 + len(options)*rowH + footerH
 
 		if modalW > c.Width-20 {
 			modalW = c.Width - 20
@@ -1192,9 +1193,10 @@ func (c *Canvas) RenderPreferencesModal(th *terminal.Theme, selectedIdx int, opt
 		c.fontEngine.DrawStringShadow(c.Pixels, c.Stride, titleX, modalY+max(0, (headerH-charH)/2), title, 0xffff55, 0x3f3f15, true)
 
 		optStartY := modalY + headerH + 4
-		for i, opt := range options {
+		c.prefRange(selectedIdx, len(options), (modalH-headerH-footerH-4)/rowH)
+		for i, opt := range options[c.PrefStart : c.PrefStart+c.PrefCount] {
 			rowY := optStartY + i*rowH
-			isSelected := (i == selectedIdx)
+			isSelected := (i+c.PrefStart == selectedIdx)
 
 			btnX := modalX + 12
 			btnW := modalW - 24
@@ -1272,13 +1274,14 @@ func (c *Canvas) RenderPreferencesModal(th *terminal.Theme, selectedIdx int, opt
 
 	optStartY := modalY + headerH + 4
 	footerY := modalY + modalH - footerH
-	for i, opt := range options {
+	c.prefRange(selectedIdx, len(options), (footerY-optStartY)/rowH)
+	for i, opt := range options[c.PrefStart : c.PrefStart+c.PrefCount] {
 		rowY := optStartY + i*rowH
 		if rowY+rowH > footerY {
 			break
 		}
 		rowBG := bg
-		if i == selectedIdx {
+		if i+c.PrefStart == selectedIdx {
 			rowBG = th.HeaderBG.ToPixel()
 			FillRect(c.Pixels, c.Stride, modalX+8, rowY+2, modalW-16, rowH-4, rowBG)
 			FillRect(c.Pixels, c.Stride, modalX+8, rowY+8, 2, rowH-16, accent)
@@ -1483,4 +1486,9 @@ func truncateString(s string, maxChars int, ellipsis string) string {
 		return string(runes[:maxChars])
 	}
 	return string(runes[:maxChars-len(eRunes)]) + ellipsis
+}
+
+func (c *Canvas) prefRange(index, total, capacity int) {
+	c.PrefCount = max(0, min(total, capacity))
+	c.PrefStart = max(0, min(total-c.PrefCount, index-c.PrefCount+1))
 }

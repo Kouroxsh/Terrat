@@ -93,6 +93,9 @@ const Panes = () => (
 );
 
 const MORE: [string, string][] = [
+  ['Rewind', 'Enable in Preferences, then press Ctrl+Shift+R to search and compare recent text screens. Visible secrets can be captured. Ctrl+Shift+Delete turns it off and clears this window’s Rewind history.'],
+  ['SSH labels', 'See the requested host on direct SSH connections. Terrat can ask before pasting multiple lines on hosts marked as production.'],
+  ['Restore your layout', 'Optionally reopen tabs, splits and local folders with fresh shells. Commands and connections stay closed.'],
   ['Search the scrollback', 'Ctrl+Shift+F searches all of it, not just the screen. Enter and Shift+Enter jump between matches.'],
   ['Safe paste', 'Paste is bracketed, and escape sequences and bidi override characters are stripped before they reach the shell.'],
   ['Seven themes', 'Terrat and Terrat Light, which follow the desktop by default, plus Tokyo Night, Catppuccin Mocha, Minecraft, Tokyo Day and Solarized Light.'],

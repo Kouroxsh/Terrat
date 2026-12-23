@@ -1,7 +1,7 @@
 <h1 align="center">Terrat</h1>
 
 <p align="center">
-  <b>A small, fast terminal for Linux that catches your typos before you hit Enter.</b>
+  <b>A Linux terminal with opt-in screen history, SSH labels and command suggestions.</b>
   <br>
   <sub>Pure Go, no CGO.</sub>
 </p>
@@ -29,13 +29,59 @@ This installs `terrat` to `~/go/bin` with a desktop entry. Or grab a `.deb`, `.r
 
 ## Why another terminal?
 
-I wanted a terminal whose source I could read in an afternoon. Most terminals are either huge C/C++ projects with decades of baggage, or Electron apps that eat half a gigabyte just to show you a prompt.
-
-Terrat is a single Go binary. No CGO, no runtime dependencies, no 400 MB install. It starts quickly and sticks to the handful of things a terminal needs to do.
-
-It won't replace Alacritty or Kitty for everyone. What it adds is small: tabs and split panes that show what they're running, and typo fixes before you hit Enter.
+When you quit a full-screen program, the shell usually comes back and its last screen disappears. With Rewind enabled, Terrat lets you search recent screens and copy text from them. Try it with a disposable Vim buffer. Type a line, wait a moment, then exit with `:q!`. Search for the line in Rewind.
 
 ## What it does
+
+### Rewind and compare
+
+**Off by default.** Open Preferences with **Ctrl+,** and enable **Rewind (stores visible text)** before running the program. This preference also enables command output capture. It applies to all panes in this window and is saved for future launches.
+
+Press **Ctrl+Shift+R** to inspect recent text screens in the current pane. Drag the timeline or use Left and Right to step through changes. Hold Shift to step ten at a time. Home and End jump to the first and last saved screen. The program continues running while you review a frozen timeline.
+
+- Press `/` to search saved screens. Enter goes back to another matching screen and Shift+Enter goes forward. Esc finishes the search.
+- Press D to pin the current screen, then step to another one. Removed lines start with `-` and additions with `+`. Press D again to leave comparison.
+- Drag over lines and press C to copy them. With no selection, C copies the whole view. Use the wheel or Page Up and Page Down to scroll.
+- Esc returns to the live session. Delete clears the pane's saved screens and command outputs. Normal shell history and scrollback have separate lifetimes.
+
+#### What you can recover
+
+Like [iTerm2 Instant Replay on macOS](https://iterm2.com/documentation-highlights.html#instant-replay), Rewind lets you step back through earlier terminal screens. Terrat runs on Linux (X11 or XWayland). It keeps **plain text** from the main and alternate screen and lets you search, copy lines and compare two samples. It does not preserve colors, cursor movement, exact formatting, process state or file contents outside the captured view.
+
+Screens are sampled after output roughly every 65–80 ms during continuous redraws. Brief changes can be missed. Rewind cannot undo a command, restore a file or recover anything after the pane closes. Keep saving your work.
+
+**Ctrl+Shift+Y** copies the last command output. **Ctrl+Shift+G** compares the last two outputs without rerunning anything. Use them at a fresh prompt. Shells emitting OSC 133 provide explicit command boundaries. For other local shells, Terrat estimates boundaries from Enter and the cursor row. Multiline prompts, resizing, redraws and missing trailing newlines can affect the result.
+
+#### Privacy and memory
+
+- When disabled, Rewind keeps neither screen samples nor the separate command output history. Ordinary scrollback, shell history, suggestions and the clipboard are separate.
+- When enabled, **any visible text can be captured**, including tokens, SSH output and text already on screen. There is no automatic secret detection. Disable it before sensitive work.
+- **Ctrl+Shift+Delete** turns Rewind off and discards its history across all panes in this window, including an open review. Other running windows are independent. In review, **Delete** clears only the current pane and leaves recording on. Visible text may be captured again.
+- An erase-saved-lines request (`CSI 3 J`) discards the pane's previous snapshots and command outputs. Clearing the visible screen alone may leave history intact. Do not rely on `clear` for privacy.
+- Terrat writes no Rewind text to disk. Removing history releases references without guaranteed memory zeroing. OS swap, crash dumps and copies made to the clipboard can retain data.
+- Each pane retains up to 600 snapshots or 4 MiB of snapshot text, whichever comes first, plus up to two outputs of 1 MiB each. Larger outputs can be omitted. An open review can hold an earlier set of frames while new ones arrive. These limits exclude normal scrollback, rendering, diff data and allocator overhead. [CPU and memory measurements](benchmarks/README.md).
+
+### SSH indicators
+
+On Linux, Terrat checks the foreground process of each pane for a direct OpenSSH client. The tab and pane show the requested destination, including the user when supplied explicitly. Host names containing a separate `prod`, `staging` or `dev` component get distinct labels and colors. Other hosts use a blue SSH label. The optional multiline production paste prompt accepts Enter to confirm and Esc to cancel.
+
+Use lowercase SSH destinations as keys in the `ssh_hosts` configuration object. For example, to mark the local alias `accounts` as production, add this field to config.json:
+
+```json
+{
+ "ssh_hosts": {
+  "accounts": { "environment": "prod", "color": "#ff786e" },
+  "qa": { "environment": "staging" },
+  "sandbox": { "environment": "dev" }
+ }
+}
+```
+
+This is a visual hint based on local process information. It cannot verify the server, resolve all SSH configuration, or follow nested connections inside a remote shell or multiplexer. Check the actual host before making changes.
+
+### Restore the workspace
+
+Enable **Restore tabs and panes** in Preferences (Ctrl+,). Terrat saves the current tab, split tree, focus and local working directories in a private `layout.json` beside the config every three seconds and on window close. The next normal launch starts fresh shells in that layout. Close the window while your panes are open to retain them. Missing directories fall back to the launch directory. Multiple windows share the last saved layout. Custom `-e` launches bypass this feature. Commands, SSH connections, terminal contents and running processes are never restored.
 
 ### Typo fixes and suggestions
 
@@ -112,6 +158,10 @@ The scrollbar drags, and clicking the track jumps where you click. Dead keys and
 | `Alt + Enter` | Apply a command suggestion |
 | `Ctrl + Shift + D` | Toggle command diagnostics |
 | `Tab` / `Right Arrow` | Accept the completion suggestion |
+| `Ctrl + Shift + R` | Rewind the active pane |
+| `Ctrl + Shift + Delete` | Disable Rewind and clear it across this window |
+| `Ctrl + Shift + Y` | Copy the last command output |
+| `Ctrl + Shift + G` | Compare the last two command outputs |
 | `Ctrl + Shift + F` | Toggle in-buffer search bar |
 | `Enter` / `Shift + Enter` | Next / previous search match |
 | `Esc` | Close search bar or preferences modal |
@@ -172,6 +222,10 @@ Default settings:
   "ghost_text": true,
   "diagnostics": true,
   "sanitize_paste": true,
+  "rewind": false,
+  "restore_layout": false,
+  "confirm_prod_paste": true,
+  "ssh_hosts": {},
   "bracketed_paste": true
 }
 ```

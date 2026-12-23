@@ -13,6 +13,9 @@ func TestTildeCompletion(t *testing.T) {
 	cwd := t.TempDir()
 	_ = os.Mkdir(filepath.Join(home, "Documents"), 0o755)
 	_ = os.WriteFile(filepath.Join(home, "notes.txt"), []byte("x"), 0o644)
+	if err := os.WriteFile(filepath.Join(home, ".bashrc"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("HOME", home)
 
 	for _, input := range []string{"~", "cd ~", "cd \"~"} {
@@ -31,8 +34,12 @@ func TestTildeCompletion(t *testing.T) {
 	if got := suggestPath("~root", cwd); got != "/" {
 		t.Fatalf("expected '/' for '~root', got %q", got)
 	}
-	if got := suggestPath("~root/.b", cwd); got != "ashrc" {
-		t.Fatalf("expected 'ashrc' for '~root/.b', got %q", got)
+	// Only the temporary home is guaranteed to be readable in CI.
+	if got := expandTilde("~root/.b"); got != filepath.Join(expandTilde("~root"), ".b") {
+		t.Fatalf("named user path: %q", got)
+	}
+	if got := suggestPath("~/.b", cwd); got != "ashrc" {
+		t.Fatalf("expected 'ashrc' for '~/.b', got %q", got)
 	}
 
 	if got := suggestPath("~nosuchuserxyz/", cwd); got != "" {

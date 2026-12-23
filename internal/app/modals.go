@@ -68,6 +68,9 @@ func getSettingsItems(appConfig *config.Config, isSearchOpen bool) []render.Pref
 	}
 
 	return []render.PrefOption{
+		{ID: "rewind", Label: "Rewind (stores visible text)", IsToggle: true, Enabled: appConfig.Rewind},
+		{ID: "layout", Label: "Restore tabs and panes", IsToggle: true, Enabled: appConfig.RestoreLayout},
+		{ID: "confirm_prod", Label: "Confirm multiline prod paste", IsToggle: true, Enabled: appConfig.ConfirmProdPaste},
 		{
 			ID:       "diagnostics",
 			Label:    "Command diagnostics",

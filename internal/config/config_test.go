@@ -237,3 +237,22 @@ func TestSaveAtomicNoTempLeftBehind(t *testing.T) {
 		t.Fatalf("expected saved theme minecraft, got %v", decoded["theme"])
 	}
 }
+
+func TestReviewAndHostSettingsRoundTrip(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	cfg := Load()
+	if cfg.Rewind || !cfg.ConfirmProdPaste || cfg.RestoreLayout {
+		t.Fatal("unexpected defaults")
+	}
+	cfg.RestoreLayout = true
+	cfg.Rewind = true
+	cfg.ConfirmProdPaste = false
+	cfg.SSHHosts = map[string]HostStyle{"db": {Environment: "prod", Color: "#ff8931"}}
+	if err := Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	c := Load()
+	if !c.RestoreLayout || !c.Rewind || c.ConfirmProdPaste || c.SSHHosts["db"] != cfg.SSHHosts["db"] {
+		t.Fatal("settings lost")
+	}
+}
