@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/Kouroxsh/Terrat/internal/terminal"
 )
@@ -202,6 +201,13 @@ type Canvas struct {
 	rows             int
 	arabicRuns       []arabicVisualRun
 	searchHighlights []byte
+
+	// App-driven attribute state; see attrs.go.
+	blinkPhaseSet   bool
+	blinkOn         bool
+	hoverLinkID     string
+	hoverLinkURI    string
+	windowUnfocused bool
 
 	TabHitBoxes          []TabHitBox
 	NewTabHitBox         [4]int
@@ -654,6 +660,10 @@ func (c *Canvas) drawCross(x, y, size int, pixel uint32) {
 
 // RenderPane draws one terminal grid into the view's rectangle.
 func (c *Canvas) RenderPane(term *terminal.Terminal, v PaneView, cursorBlink bool, searchMatches []SearchMatch, activeSearchIdx int, hoveredURL *URLRange, ghostText string, diag *DiagnosticInfo) {
+	// Read the DECSCUSR style before taking the read lock: CursorStyle
+	// locks itself, and a recursive read lock can deadlock behind a
+	// queued writer. A style change racing this frame lands next frame.
+	cursorStyle := term.CursorStyle()
 	term.RLock()
 	defer term.RUnlock()
 
@@ -670,8 +680,18 @@ func (c *Canvas) RenderPane(term *terminal.Terminal, v PaneView, cursorBlink boo
 	gridStartY := v.Y
 	gridStartX := v.X
 	curX, curY, curVis := term.CursorLocked()
-	// Only the focused pane shows a cursor.
-	curVis = curVis && v.Focused
+	// The focused pane of a focused window shows the DECSCUSR shape,
+	// blinking only when the style blinks (a steady style ignores the
+	// app's blink phase). An unfocused pane or window shows a hollow
+	// block instead, steady.
+	shape := cursorShapeOf(cursorStyle)
+	cursorFocused := v.Focused && !c.windowUnfocused
+	cursorOn := curVis && cursorFocused && (!cursorStyle.Blinking() || cursorBlink)
+	blockCursor := cursorOn && shape == cursorShapeBlock
+	hollowCursor := curVis && !cursorFocused
+	overlayCursor := hollowCursor || (cursorOn && shape != cursorShapeBlock)
+	cursorHandled := false // an RTL caret already drew this frame's cursor
+	textBlinkOn := c.textBlinkOn(cursorBlink)
 	renderCurX := curX
 	if renderCurX >= cols && cols > 0 {
 		renderCurX = cols - 1
@@ -720,12 +740,44 @@ func (c *Canvas) RenderPane(term *terminal.Terminal, v PaneView, cursorBlink boo
 	for y := 0; y < rows; y++ {
 		cellY := gridStartY + (y * charH)
 
+		// One pass over the row decides what is drawn as a unit: shaped
+		// RTL runs (Arabic with embedded Latin, numbers and punctuation),
+		// multi-cell emoji sequences, and programming ligatures. The cell
+		// loop below then paints backgrounds and ordinary glyphs, and the
+		// RTL runs are shaped over the top.
+		rowRunes := make([]rune, cols)
+		hasArabic := false
+		for x := 0; x < cols; x++ {
+			rowRunes[x] = term.GetCellLocked(x, y).Char
+			if arabicRune(rowRunes[x]) {
+				hasArabic = true
+			}
+		}
+		var arabic *arabicRenderer
+		var spans []rtlSpan
+		if hasArabic {
+			arabic = c.fontEngine.arabicRenderer()
+			if arabic != nil {
+				spans = rtlSpans(rowRunes, arabic.hasGlyph)
+			}
+		}
+		inRTL := func(x int) bool {
+			for _, span := range spans {
+				if x >= span.start && x < span.end {
+					return true
+				}
+			}
+			return false
+		}
+		emojiSpans := c.emojiSpans(term, y, cols, inRTL)
+		ligSpans := c.ligatureSpans(term, y, cols, y, highlights, renderCurX, effectiveCurY, curVis && cursorFocused && y == effectiveCurY, hoveredURL, inRTL, emojiSpans)
+
 		for x := 0; x < cols; x++ {
 			cell := term.GetCellLocked(x, y)
 			cellX := gridStartX + (x * charW)
 
 			if cell.Continuation {
-				if x == renderCurX && y == effectiveCurY && effectiveCurY < rows && curVis && cursorBlink {
+				if x == renderCurX && y == effectiveCurY && effectiveCurY < rows && blockCursor {
 					if isMC {
 						DrawRectBorder(c.Pixels, c.Stride, cellX, cellY, charW, charH, 0x000000)
 						FillRect(c.Pixels, c.Stride, cellX+1, cellY+1, charW-2, charH-2, 0x55ffff)
@@ -736,18 +788,7 @@ func (c *Canvas) RenderPane(term *terminal.Terminal, v PaneView, cursorBlink boo
 				continue
 			}
 
-			fg := cell.FG
-			if fg == terminal.ColorDefaultFG || fg == 0 {
-				fg = th.FG
-			}
-			bg := cell.BG
-			if bg == terminal.ColorDefaultBG || bg == 0 {
-				bg = th.BG
-			}
-
-			if cell.Inverse {
-				fg, bg = bg, fg
-			}
+			fg, bg := resolveCellColors(cell, th)
 
 			var highlight byte
 			if len(highlights) > 0 {
@@ -766,14 +807,28 @@ func (c *Canvas) RenderPane(term *terminal.Terminal, v PaneView, cursorBlink boo
 				}
 			}
 
-			if term.IsSelectedLocked(x, y) {
+			selected := term.IsSelectedLocked(x, y)
+			if selected {
 				bg = th.SelectionBG
 				fg = th.SelectionFG
 			}
 
-			isCursor := (x == renderCurX && y == effectiveCurY && effectiveCurY < rows && curVis && cursorBlink)
+			// isCursor is the solid block cursor, which swaps the cell's
+			// colours below; bar, underline and hollow cursors are an
+			// overlay after the grid, so the glyph keeps its colours.
+			isCursor := (x == renderCurX && y == effectiveCurY && effectiveCurY < rows && blockCursor)
+			overridden := isSearchMatch || selected
+			// Blink hides the glyph and its decorations in the off phase;
+			// a block cursor on the cell reveals it. Dim blends the
+			// foreground toward the background, unless selection or search
+			// recoloured the cell.
+			hidden := cell.Blink && !textBlinkOn && !isCursor
+			dimmed := cell.Dim && !overridden && !isCursor
+			hover := (hoveredURL != nil && y == hoveredURL.Row && x >= hoveredURL.StartCol && x <= hoveredURL.EndCol) || c.linkHovered(cell)
+			_, inEmoji := emojiSpans[x]
+			_, inLig := ligSpans[x]
 			if isCursor {
-				if isMC {
+				if isMC && !inRTL(x) && !inEmoji && !inLig {
 					curW := charW
 					if cell.Wide {
 						curW = 2 * charW
@@ -791,14 +846,13 @@ func (c *Canvas) RenderPane(term *terminal.Terminal, v PaneView, cursorBlink boo
 						char = ' '
 					}
 					if char != ' ' {
-						var mask *GlyphMask
-						if cell.Wide {
-							mask = c.fontEngine.GetWideGlyph(char, cell.Bold)
-						} else {
-							mask = c.fontEngine.GetGlyph(char, cell.Bold)
+						mask := c.fontEngine.GetClusterGlyph(char, cell.ExtraRunes(), cell.Bold, cell.Wide)
+						if cell.Italic {
+							mask = c.fontEngine.ItalicMask(mask)
 						}
 						DrawGlyphBlit(c.Pixels, c.Stride, cellX, cellY, mask, fgPixel, bgPixel, false, baseline)
 					}
+					c.drawDecorations(cellX, cellY, curW, x*charW, cell, fgPixel, hover)
 					if cell.Wide {
 						x++
 					}
@@ -810,85 +864,174 @@ func (c *Canvas) RenderPane(term *terminal.Terminal, v PaneView, cursorBlink boo
 
 			fgPixel := fg.ToPixel()
 			bgPixel := bg.ToPixel()
+			if dimmed {
+				fgPixel = dimPixel(fgPixel, bgPixel)
+			}
+			if hidden {
+				fgPixel = bgPixel
+			}
 
 			char := cell.Char
 			if char == 0 {
 				char = ' '
 			}
 
-			isHoveredURL := (hoveredURL != nil && y == hoveredURL.Row && x >= hoveredURL.StartCol && x <= hoveredURL.EndCol)
-
-			if arabicRune(char) && !c.fontEngine.arabicLoaded {
-				c.fontEngine.arabic = newArabicRenderer()
-				c.fontEngine.arabicLoaded = true
-			}
-			if c.fontEngine.arabic != nil && arabicRune(char) {
-				// Drawn as shaped runs after this row's cells.
+			if inRTL(x) {
+				// Drawn as a shaped run after this row's cells.
 				FillRect(c.Pixels, c.Stride, cellX, cellY, charW, charH, bgPixel)
 				continue
 			}
+			if span, ok := emojiSpans[x]; ok {
+				// One joined emoji over the cells its components occupy;
+				// selection or cursor on any component recolours the
+				// background of the whole sequence.
+				spanHover, spanOverridden, spanCursor := hover, overridden, isCursor
+				for col := x; col < span.end; col++ {
+					if term.IsSelectedLocked(col, y) {
+						bg, fg = th.SelectionBG, th.SelectionFG
+						spanOverridden = true
+					}
+					if col == renderCurX && y == effectiveCurY && blockCursor {
+						bg = th.Cursor
+						spanCursor = true
+					}
+					if (hoveredURL != nil && y == hoveredURL.Row && col >= hoveredURL.StartCol && col <= hoveredURL.EndCol) ||
+						c.linkHovered(term.GetCellLocked(col, y)) {
+						spanHover = true
+					}
+				}
+				spanFG, spanBG := fg.ToPixel(), bg.ToPixel()
+				spanDimmed := cell.Dim && !spanOverridden && !spanCursor
+				if spanDimmed {
+					spanFG = dimPixel(spanFG, spanBG)
+				}
+				FillRect(c.Pixels, c.Stride, cellX, cellY, (span.end-x)*charW, charH, spanBG)
+				if !(cell.Blink && !textBlinkOn && !spanCursor) {
+					mask := span.mask
+					if cell.Italic {
+						mask = c.fontEngine.ItalicMask(mask)
+					}
+					DrawGlyphBlit(c.Pixels, c.Stride, cellX, cellY, mask, spanFG, spanBG, false, baseline)
+					if spanDimmed {
+						// Colour glyphs ignore the foreground; dim the
+						// composited result toward the background.
+						c.blendRectToward(cellX, cellY, 2*charW, charH, spanBG, 0.5)
+					}
+					c.drawDecorations(cellX, cellY, (span.end-x)*charW, x*charW, cell, spanFG, spanHover)
+				}
+				x = span.end - 1
+				continue
+			}
+			if span, ok := ligSpans[x]; ok {
+				DrawGlyphBlit(c.Pixels, c.Stride, cellX, cellY, span.mask, fgPixel, bgPixel, false, baseline)
+				x = span.end - 1
+				continue
+			}
 
-			if char == ' ' && !isCursor && !cell.Underline && !isHoveredURL && !isSearchMatch {
+			if char == ' ' && len(cell.ExtraRunes()) == 0 && !isCursor && underlineStyleOf(cell) == terminal.UnderlineStyleNone && !cell.Strikethrough && !hover && !isSearchMatch {
 				if bg != th.BG {
 					FillRect(c.Pixels, c.Stride, cellX, cellY, charW, charH, bgPixel)
 				}
 				continue
 			}
 
-			var mask *GlyphMask
-			if cell.Wide {
-				mask = c.fontEngine.GetWideGlyph(char, cell.Bold)
-			} else {
-				mask = c.fontEngine.GetGlyph(char, cell.Bold)
+			mask := c.fontEngine.GetClusterGlyph(char, cell.ExtraRunes(), cell.Bold, cell.Wide)
+			// An emoji-presentation or keycap cluster in a single column
+			// (❤️, 1️⃣) borrows the next cell when it is empty and
+			// unstyled, instead of shrinking to half height.
+			if !cell.Wide && mask.RGBA != nil && x+1 < cols && !isCursor {
+				next := term.GetCellLocked(x+1, y)
+				if (next.Char == 0 || next.Char == ' ') && !next.Inverse && !next.Underline &&
+					!next.Strikethrough && next.Link == nil &&
+					!term.IsSelectedLocked(x+1, y) &&
+					(len(highlights) == 0 || highlights[y*cols+x+1] == 0) &&
+					!(y == effectiveCurY && curVis && x+1 == renderCurX) {
+					text := string(char)
+					for _, m := range cell.ExtraRunes() {
+						if !isInvisibleFormat(m) {
+							text += string(m)
+						}
+					}
+					if wide := c.fontEngine.GetEmojiSequenceMask(text, 2); wide != nil {
+						FillRect(c.Pixels, c.Stride, cellX, cellY, 2*charW, charH, bgPixel)
+						if !hidden {
+							if cell.Italic {
+								wide = c.fontEngine.ItalicMask(wide)
+							}
+							DrawGlyphBlit(c.Pixels, c.Stride, cellX, cellY, wide, fgPixel, bgPixel, false, baseline)
+							if dimmed {
+								c.blendRectToward(cellX, cellY, 2*charW, charH, bgPixel, 0.5)
+							}
+							c.drawDecorations(cellX, cellY, 2*charW, x*charW, cell, fgPixel, hover)
+						}
+						x++
+						continue
+					}
+				}
 			}
-			if isMC && bg == th.BG && !isSearchMatch && !term.IsSelectedLocked(x, y) {
-				DrawGlyphBlitTransparent(c.Pixels, c.Stride, cellX, cellY, mask, fgPixel, cell.Underline || isHoveredURL, baseline)
-			} else {
-				DrawGlyphBlit(c.Pixels, c.Stride, cellX, cellY, mask, fgPixel, bgPixel, cell.Underline || isHoveredURL, baseline)
+			cellW := charW
+			if cell.Wide {
+				cellW = 2 * charW
+			}
+			switch {
+			case hidden && mask.RGBA != nil:
+				// A colour glyph ignores the foreground, so hiding it
+				// means painting the background only.
+				FillRect(c.Pixels, c.Stride, cellX, cellY, cellW, charH, bgPixel)
+			case hidden && isMC && bg == th.BG && !overridden:
+				// Leave the pattern showing through.
+			default:
+				if cell.Italic && !hidden {
+					mask = c.fontEngine.ItalicMask(mask)
+				}
+				if isMC && bg == th.BG && !isSearchMatch && !selected {
+					DrawGlyphBlitTransparent(c.Pixels, c.Stride, cellX, cellY, mask, fgPixel, false, baseline)
+				} else {
+					DrawGlyphBlit(c.Pixels, c.Stride, cellX, cellY, mask, fgPixel, bgPixel, false, baseline)
+				}
+				if dimmed && mask.RGBA != nil {
+					c.blendRectToward(cellX, cellY, cellW, charH, bgPixel, 0.5)
+				}
+				if !hidden {
+					c.drawDecorations(cellX, cellY, cellW, x*charW, cell, fgPixel, hover)
+				}
 			}
 			if cell.Wide {
 				x++
 			}
 		}
-		if a := c.fontEngine.arabic; a != nil {
-			for x := 0; x < cols; {
-				cell := term.GetCellLocked(x, y)
-				if !arabicRune(cell.Char) {
-					x++
-					continue
-				}
-				start := x
+		if arabic != nil {
+			for _, span := range spans {
+				start, x := span.start, span.end
 				var rs []rune
-				// rcol maps each rune of rs to its grid column; a cell may carry
-				// an attached zero-width mark (ZWNJ, harakat) after its base rune.
+				// rcol maps each rune of rs to its grid column; a cell may
+				// carry attached zero-width marks (ZWNJ, harakat, accents
+				// on embedded Latin) after its base rune. Invisible format
+				// controls are dropped here and neutralized again in the
+				// shaper, so they can never reorder the run.
 				var rcol []int
-				hasMarks := false
-				for x < cols {
-					cur := term.GetCellLocked(x, y)
+				for col := start; col < x; col++ {
+					cur := term.GetCellLocked(col, y)
+					if cur.Continuation {
+						continue
+					}
 					r := cur.Char
-					if arabicRune(r) || (r >= '0' && r <= '9') {
-						rs = append(rs, r)
-						rcol = append(rcol, x)
-						for _, m := range cur.ExtraRunes() {
-							rs = append(rs, m)
-							rcol = append(rcol, x)
-							hasMarks = true
+					if r == 0 {
+						r = ' '
+					}
+					rs = append(rs, r)
+					rcol = append(rcol, col)
+					for _, m := range cur.ExtraRunes() {
+						if isInvisibleFormat(m) {
+							continue
 						}
-						x++
-						continue
+						rs = append(rs, m)
+						rcol = append(rcol, col)
 					}
-					// Include spaces between Arabic words, but not surrounding text.
-					if r == ' ' && x+1 < cols && (arabicRune(term.GetCellLocked(x+1, y).Char) || (term.GetCellLocked(x+1, y).Char >= '0' && term.GetCellLocked(x+1, y).Char <= '9')) {
-						rs = append(rs, r)
-						rcol = append(rcol, x)
-						x++
-						continue
-					}
-					break
 				}
 				text := string(rs)
-				arabicSize := c.fontEngine.fontSize
-				arabicBaseline := baseline - a.baselineLift(arabicSize)
+				arabicSize := c.fontEngine.FontSize()
+				arabicBaseline := baseline - arabic.baselineLift(arabicSize)
 				logicalWidth := (x - start) * charW
 				drawWidth := logicalWidth
 				// Borrow only unstyled empty cells; never cover other text or
@@ -898,15 +1041,15 @@ func (c *Canvas) RenderPane(term *terminal.Terminal, v PaneView, cursorBlink boo
 				// it as a caret at the visual end of the RTL text (its left edge)
 				// instead of leaving a block far away at the logical column.
 				endCaret := false
-				if y == effectiveCurY && curVis && x == renderCurX && x < cols && !isMC {
+				if y == effectiveCurY && curVis && cursorFocused && x == renderCurX && x < cols && !isMC {
 					cc := term.GetCellLocked(x, y)
 					endCaret = (cc.Char == 0 || cc.Char == ' ') && !cc.Inverse && !cc.Underline &&
-						(cc.BG == 0 || cc.BG == terminal.ColorDefaultBG || cc.BG == th.BG)
+						((cc.BG == 0 && cc.BGKind == terminal.ColorKindDefault) || cc.BG == terminal.ColorDefaultBG || cc.BG == th.BG)
 				}
 				if !isMC && x < cols {
-					naturalWidth := a.naturalWidth(text, arabicSize)
+					naturalWidth := arabic.naturalWidth(text, arabicSize)
 					if naturalWidth > logicalWidth {
-						cursorAfter := y == effectiveCurY && curVis && x == renderCurX && !endCaret
+						cursorAfter := y == effectiveCurY && curVis && cursorFocused && x == renderCurX && !endCaret
 						last := start + (naturalWidth+charW-1)/charW
 						if cursorAfter {
 							last++
@@ -915,7 +1058,7 @@ func (c *Canvas) RenderPane(term *terminal.Terminal, v PaneView, cursorBlink boo
 						for col := x; safe && col < last; col++ {
 							next := term.GetCellLocked(col, y)
 							if (next.Char != 0 && next.Char != ' ') ||
-								(next.BG != 0 && next.BG != terminal.ColorDefaultBG && next.BG != th.BG) ||
+								((next.BG != 0 || next.BGKind != terminal.ColorKindDefault) && next.BG != terminal.ColorDefaultBG && next.BG != th.BG) ||
 								next.Inverse || next.Underline || term.IsSelectedLocked(col, y) ||
 								(len(highlights) > 0 && highlights[y*cols+col] != 0) ||
 								(y == effectiveCurY && curVis && col == renderCurX && !cursorAfter && !endCaret) {
@@ -937,60 +1080,169 @@ func (c *Canvas) RenderPane(term *terminal.Terminal, v PaneView, cursorBlink boo
 					// Clear it before drawing the wider run and repaint it below.
 					FillRect(c.Pixels, c.Stride, gridStartX+x*charW, cellY, charW, charH, th.BG.ToPixel())
 				}
-				mask := a.shape(text, drawWidth, charH, arabicBaseline, arabicSize)
-				clusterCols := mask.Clusters
-				if hasMarks {
-					// Translate rune indices into column offsets.
-					clusterCols = make([]int, len(mask.Clusters))
-					for i, cl := range mask.Clusters {
-						if cl >= 0 && cl < len(rcol) {
-							clusterCols[i] = rcol[cl] - start
-						} else {
-							clusterCols[i] = -1
+				mask := arabic.shape(text, drawWidth, charH, arabicBaseline, arabicSize)
+				// Translate rune-index clusters into column offsets. A glyph
+				// covering several runes (lam-alef, base plus harakat) maps
+				// to the whole span of columns it covers.
+				clusterCols := make([]int, len(mask.Clusters))
+				clusterEndCols := make([]int, len(mask.Clusters))
+				for i, cl := range mask.Clusters {
+					if cl >= 0 && cl < len(rcol) {
+						clusterCols[i] = rcol[cl] - start
+						endRune := len(rs)
+						if i < len(mask.ClusterEnds) && mask.ClusterEnds[i] > cl {
+							endRune = min(mask.ClusterEnds[i], len(rs))
 						}
+						if endRune < len(rcol) {
+							clusterEndCols[i] = rcol[endRune] - start
+						} else {
+							clusterEndCols[i] = x - start
+						}
+						if clusterEndCols[i] <= clusterCols[i] {
+							clusterEndCols[i] = clusterCols[i] + 1
+						}
+					} else {
+						clusterCols[i] = -1
+						clusterEndCols[i] = -1
 					}
 				}
 				if v.Focused {
-					c.arabicRuns = append(c.arabicRuns, arabicVisualRun{row: y, pixelX: gridStartX + start*charW, start: start, clusters: clusterCols})
+					c.arabicRuns = append(c.arabicRuns, arabicVisualRun{
+						row: y, pixelX: gridStartX + start*charW, start: start,
+						logicalWidth: logicalWidth,
+						clusters:     clusterCols, clusterEnds: clusterEndCols,
+					})
 				}
-				FillRect(c.Pixels, c.Stride, gridStartX+start*charW, cellY, mask.Width, charH, th.BG.ToPixel())
-				for px, cluster := range mask.Clusters {
+				// Gap pixels (spaces, padding) take the nearest cluster's
+				// attributes so selection and search backgrounds stay
+				// continuous across the run instead of showing holes.
+				nearest := make([]int, len(mask.Clusters))
+				last := -1
+				for i, cl := range mask.Clusters {
+					if cl >= 0 {
+						last = i
+					}
+					nearest[i] = last
+				}
+				last = -1
+				for i := len(mask.Clusters) - 1; i >= 0; i-- {
+					if mask.Clusters[i] >= 0 {
+						last = i
+					}
+					if nearest[i] < 0 || (last >= 0 && last-i < i-nearest[i]) {
+						nearest[i] = last
+					}
+				}
+				// Resolve each shaped pixel column's style once: the cell
+				// its cluster belongs to, with search, selection and the
+				// block cursor applied to any column the glyph covers (a
+				// ligature cannot be half selected or half under the
+				// cursor), plus dim, blink and hover.
+				type colStyle struct {
+					fgP, bgP uint32
+					decoCell terminal.Cell
+					hover    bool
+					hidden   bool
+					ok       bool
+				}
+				styles := make([]colStyle, len(mask.Clusters))
+				for px := range mask.Clusters {
+					src := nearest[px]
+					if src < 0 {
+						continue
+					}
+					cluster := mask.Clusters[src]
 					if cluster < 0 || cluster >= len(rs) {
 						continue
 					}
+					endRune := len(rs)
+					if src < len(mask.ClusterEnds) && mask.ClusterEnds[src] > cluster {
+						endRune = min(mask.ClusterEnds[src], len(rs))
+					}
 					col := rcol[cluster]
 					shapedCell := term.GetCellLocked(col, y)
-					fg, bg := shapedCell.FG, shapedCell.BG
-					if fg == terminal.ColorDefaultFG || fg == 0 {
-						fg = th.FG
-					}
-					if bg == terminal.ColorDefaultBG || bg == 0 {
-						bg = th.BG
-					}
-					if shapedCell.Inverse {
-						fg, bg = bg, fg
-					}
-					if len(highlights) != 0 && highlights[y*cols+col] != 0 {
-						bg = terminal.Color(0xe0af68)
-						if highlights[y*cols+col] == 2 {
-							bg = terminal.Color(0x9ece6a)
+					fg, bg := resolveCellColors(shapedCell, th)
+					st := colStyle{decoCell: shapedCell, ok: true}
+					overridden, cursorHere := false, false
+					anyDim, anyBlink := shapedCell.Dim, shapedCell.Blink
+					for ri := cluster; ri < endRune; ri++ {
+						c2 := rcol[ri]
+						cell2 := term.GetCellLocked(c2, y)
+						anyDim = anyDim || cell2.Dim
+						anyBlink = anyBlink || cell2.Blink
+						if underlineStyleOf(st.decoCell) == terminal.UnderlineStyleNone &&
+							(underlineStyleOf(cell2) != terminal.UnderlineStyleNone || cell2.Strikethrough) {
+							st.decoCell = cell2
 						}
-						fg = terminal.Color(0x15161e)
+						if len(highlights) != 0 && highlights[y*cols+c2] != 0 {
+							bg = terminal.Color(0xe0af68)
+							if highlights[y*cols+c2] == 2 {
+								bg = terminal.Color(0x9ece6a)
+							}
+							fg = terminal.Color(0x15161e)
+							overridden = true
+						}
+						if term.IsSelectedLocked(c2, y) {
+							fg, bg = th.SelectionFG, th.SelectionBG
+							overridden = true
+						}
+						if c2 == renderCurX && y == effectiveCurY && blockCursor {
+							fg, bg = bg, th.Cursor
+							cursorHere = true
+						}
+						if (hoveredURL != nil && y == hoveredURL.Row && c2 >= hoveredURL.StartCol && c2 <= hoveredURL.EndCol) ||
+							c.linkHovered(cell2) {
+							st.hover = true
+						}
 					}
-					if term.IsSelectedLocked(col, y) {
-						fg, bg = th.SelectionFG, th.SelectionBG
+					st.fgP, st.bgP = fg.ToPixel(), bg.ToPixel()
+					if anyDim && !overridden && !cursorHere {
+						st.fgP = dimPixel(st.fgP, st.bgP)
 					}
-					if col == renderCurX && y == effectiveCurY && curVis && cursorBlink {
-						fg, bg = bg, th.Cursor
+					st.hidden = anyBlink && !textBlinkOn && !cursorHere
+					if st.hidden {
+						st.fgP = st.bgP
 					}
-					// Repaint the visual column using the attributes of its logical cluster.
-					// The shaped run's background was already drawn cell by cell above.
-					screenX := gridStartX + start*charW + px
-					fgP, bgP := fg.ToPixel(), bg.ToPixel()
+					styles[px] = st
+				}
+				// Italic shears the whole shaped run (per-glyph shear would
+				// break the joins), keyed on its first real character.
+				italicRun := false
+				for col := start; col < x; col++ {
+					cc := term.GetCellLocked(col, y)
+					if !cc.Continuation && cc.Char != 0 && cc.Char != ' ' {
+						italicRun = cc.Italic
+						break
+					}
+				}
+				loPx, hiPx := 0, mask.Width
+				if italicRun {
 					for py := 0; py < charH; py++ {
-						alpha := int(mask.Alpha[py*mask.Width+px])
-						if shapedCell.Underline && py == baseline+1 {
-							alpha = 255
+						loPx = min(loPx, italicShift(py, baseline))
+						hiPx = max(hiPx, mask.Width+italicShift(py, baseline))
+					}
+				}
+				for py := 0; py < charH; py++ {
+					shift := 0
+					if italicRun {
+						shift = italicShift(py, baseline)
+					}
+					for destPx := loPx; destPx < hiPx; destPx++ {
+						srcPx := destPx - shift
+						if len(styles) == 0 {
+							break
+						}
+						st := styles[min(max(srcPx, 0), len(styles)-1)]
+						if !st.ok {
+							continue
+						}
+						alpha := 0
+						if srcPx >= 0 && srcPx < mask.Width {
+							alpha = int(mask.Alpha[py*mask.Width+srcPx])
+						}
+						screenX := gridStartX + start*charW + destPx
+						if screenX < 0 || screenX >= c.Width {
+							continue
 						}
 						off := (cellY+py)*c.Stride + screenX*4
 						if off < 0 || off+3 >= len(c.Pixels) {
@@ -998,21 +1250,38 @@ func (c *Canvas) RenderPane(term *terminal.Terminal, v PaneView, cursorBlink boo
 						}
 						inv := 255 - alpha
 						for channel := 0; channel < 3; channel++ {
-							c.Pixels[off+channel] = byte((int(byte(fgP>>(8*channel)))*alpha + int(byte(bgP>>(8*channel)))*inv) / 255)
+							c.Pixels[off+channel] = byte((int(byte(st.fgP>>(8*channel)))*alpha + int(byte(st.bgP>>(8*channel)))*inv) / 255)
 						}
 						c.Pixels[off+3] = 255
 					}
 				}
-				if endCaret && cursorBlink {
+				// Decorations follow the cluster mapping, so a partly
+				// underlined run underlines exactly its glyphs, in the
+				// style and colour of the cell each column belongs to.
+				for px := range mask.Clusters {
+					st := styles[px]
+					if !st.ok || st.hidden {
+						continue
+					}
+					c.drawDecorationColumn(gridStartX+start*charW+px, cellY, start*charW+px, st.decoCell, st.fgP, st.hover)
+				}
+				if endCaret && cursorOn {
 					const caretW = 2
 					caretX := gridStartX + start*charW - caretW
 					if start == 0 {
 						caretX = gridStartX
 					}
 					FillRect(c.Pixels, c.Stride, caretX, cellY, caretW, charH, th.Cursor.ToPixel())
+					cursorHandled = true
 				}
-				if moveCursor && cursorBlink {
-					FillRect(c.Pixels, c.Stride, gridStartX+start*charW+drawWidth, cellY, charW, charH, th.Cursor.ToPixel())
+				if moveCursor && cursorOn {
+					mx := gridStartX + start*charW + drawWidth
+					if shape == cursorShapeBlock {
+						FillRect(c.Pixels, c.Stride, mx, cellY, charW, charH, th.Cursor.ToPixel())
+					} else {
+						c.drawCursorOverlay(mx, cellY, charW, charH, shape, false, th.Cursor.ToPixel())
+					}
+					cursorHandled = true
 				}
 			}
 		}
@@ -1024,25 +1293,49 @@ func (c *Canvas) RenderPane(term *terminal.Terminal, v PaneView, cursorBlink boo
 		ghostBGPixel := defaultBGPixel
 
 		gx := curX
-		for _, r := range ghostText {
-			if gx >= cols {
+		for _, cluster := range graphemeClusters(ghostText) {
+			w := clusterWidth(cluster)
+			if w == 0 {
+				continue
+			}
+			if gx+w > cols {
 				break
 			}
-			cell := term.GetCellLocked(gx, effectiveCurY)
-			if cell.Char != 0 && cell.Char != ' ' {
+			empty := true
+			for col := gx; col < gx+w; col++ {
+				cell := term.GetCellLocked(col, effectiveCurY)
+				if cell.Char != 0 && cell.Char != ' ' {
+					empty = false
+				}
+			}
+			if !empty {
 				break
 			}
-
 			cellX := gridStartX + (gx * charW)
+			crs := []rune(cluster)
 			var mask *GlyphMask
-			if terminal.RuneWidth(r) == 2 {
-				mask = c.fontEngine.GetWideGlyph(r, false)
-			} else {
-				mask = c.fontEngine.GetGlyph(r, false)
+			if arabicRune(crs[0]) {
+				if a := c.fontEngine.arabicRenderer(); a != nil {
+					mask = a.shape(cluster, w*charW, charH, baseline-a.baselineLift(c.fontEngine.FontSize()), c.fontEngine.FontSize())
+				}
+			}
+			if mask == nil {
+				mask = c.fontEngine.GetClusterGlyph(crs[0], crs[1:], false, w == 2)
 			}
 			DrawGlyphBlit(c.Pixels, c.Stride, cellX, ghostY, mask, ghostFGPixel, ghostBGPixel, false, baseline)
-			gx += terminal.RuneWidth(r)
+			gx += w
 		}
+	}
+
+	// Bar, underline and hollow cursors overlay the drawn cell (after
+	// ghost text, which would otherwise paint over the bar).
+	if overlayCursor && !cursorHandled && effectiveCurY >= 0 && effectiveCurY < rows {
+		curW := charW
+		if term.GetCellLocked(renderCurX, effectiveCurY).Wide {
+			curW = 2 * charW
+		}
+		c.drawCursorOverlay(gridStartX+renderCurX*charW, gridStartY+effectiveCurY*charH,
+			curW, charH, shape, hollowCursor, th.Cursor.ToPixel())
 	}
 
 	if diag != nil && !term.IsAltLocked() && scrollOff == 0 && effectiveCurY >= 0 && effectiveCurY < rows {
@@ -1118,6 +1411,163 @@ func (c *Canvas) RenderPane(term *terminal.Terminal, v PaneView, cursorBlink boo
 		}
 	}
 
+}
+
+// cellSpan is a range of columns drawn as one glyph mask: a joined emoji
+// sequence or a programming ligature.
+type cellSpan struct {
+	start, end int
+	mask       *GlyphMask
+}
+
+// emojiSpans finds multi-cell emoji sequences in a row: ZWJ chains
+// (👨‍👩‍👧), skin-tone pairs (👍🏽) and flag pairs (🇮🇷). Each is shaped to
+// the single glyph the emoji font provides and drawn in two cells, however
+// many columns its components occupy in the grid. When the font has no
+// joined glyph the components keep their own cells.
+func (c *Canvas) emojiSpans(term *terminal.Terminal, y, cols int, inRTL func(int) bool) map[int]cellSpan {
+	spans := make(map[int]cellSpan)
+	cellText := func(cell terminal.Cell) string {
+		rs := []rune{cell.Char}
+		for _, m := range cell.ExtraRunes() {
+			if !isInvisibleFormat(m) {
+				rs = append(rs, m)
+			}
+		}
+		return string(rs)
+	}
+	hasZWJ := func(cell terminal.Cell) bool {
+		for _, m := range cell.ExtraRunes() {
+			if m == '\u200d' {
+				return true
+			}
+		}
+		return false
+	}
+	for x := 0; x < cols; {
+		cell := term.GetCellLocked(x, y)
+		if inRTL(x) || cell.Continuation {
+			x++
+			continue
+		}
+		// Flag: two regional indicators, one cell each.
+		if isRegionalIndicator(cell.Char) && x+1 < cols {
+			next := term.GetCellLocked(x+1, y)
+			if isRegionalIndicator(next.Char) && !next.Continuation {
+				text := cellText(cell) + cellText(next)
+				if mask := c.fontEngine.GetEmojiSequenceMask(text, 2); mask != nil {
+					spans[x] = cellSpan{x, x + 2, mask}
+					x += 2
+					continue
+				}
+			}
+		}
+		// Wide emoji, possibly joined to skin tones and ZWJ components.
+		if cell.Wide && isEmojiRune(cell.Char) && x+1 < cols {
+			end := x + 2
+			text := cellText(cell)
+			joined := false
+			for end+1 < cols {
+				next := term.GetCellLocked(end, y)
+				last := term.GetCellLocked(end-2, y)
+				if next.Wide && isSkinTone(next.Char) {
+					text += cellText(next)
+					end += 2
+					joined = true
+					continue
+				}
+				if hasZWJ(last) && next.Wide && isEmojiRune(next.Char) {
+					text += cellText(next)
+					end += 2
+					joined = true
+					continue
+				}
+				break
+			}
+			if joined {
+				if mask := c.fontEngine.GetEmojiSequenceMask(text, 2); mask != nil {
+					spans[x] = cellSpan{x, end, mask}
+					x = end
+					continue
+				}
+			}
+			x += 2
+			continue
+		}
+		x++
+	}
+	return spans
+}
+
+// ligatureSpans finds operator sequences the primary font ligates, in
+// uniformly styled cells with no cursor, selection, search highlight or URL
+// hover on them. Anything else keeps per-cell glyphs, so the grid, cursor
+// and selection geometry never move.
+func (c *Canvas) ligatureSpans(term *terminal.Terminal, y, cols, row int, highlights []byte, renderCurX, effectiveCurY int, curVis bool, hoveredURL *URLRange, inRTL func(int) bool, emojiSpans map[int]cellSpan) map[int]cellSpan {
+	spans := make(map[int]cellSpan)
+	memo := make(map[string]*GlyphMask)
+	blocked := func(x int) bool {
+		if inRTL(x) {
+			return true
+		}
+		for start, span := range emojiSpans {
+			if x >= start && x < span.end {
+				return true
+			}
+		}
+		return false
+	}
+	for x := 0; x < cols; {
+		cell := term.GetCellLocked(x, y)
+		// Styled cells keep per-cell glyphs: a ligature mask has no way
+		// to be half dim, italic, blinking, struck through or linked.
+		if blocked(x) || cell.Continuation || cell.Wide || cell.Bold || cell.Underline || cell.Inverse ||
+			cell.Dim || cell.Italic || cell.Blink || cell.Strikethrough || cell.Link != nil ||
+			cell.Char < 0x21 || cell.Char > 0x7e || len(cell.ExtraRunes()) != 0 {
+			x++
+			continue
+		}
+		matched := false
+		for _, op := range ligatureOperators {
+			n := len(op)
+			if x+n > cols || rune(op[0]) != cell.Char {
+				continue
+			}
+			ok := true
+			for i := 0; i < n; i++ {
+				cc := term.GetCellLocked(x+i, y)
+				if blocked(x+i) || cc.Char != rune(op[i]) || cc.Continuation || cc.Wide ||
+					cc.Bold || cc.Underline || cc.Inverse || cc.Dim || cc.Italic || cc.Blink ||
+					cc.Strikethrough || cc.Link != nil || len(cc.ExtraRunes()) != 0 ||
+					cc.FG != cell.FG || cc.BG != cell.BG ||
+					term.IsSelectedLocked(x+i, y) ||
+					(len(highlights) > 0 && highlights[row*cols+x+i] != 0) ||
+					(curVis && row == effectiveCurY && x+i == renderCurX) ||
+					(hoveredURL != nil && hoveredURL.Row == row && x+i >= hoveredURL.StartCol && x+i <= hoveredURL.EndCol) {
+					ok = false
+					break
+				}
+			}
+			if !ok {
+				continue
+			}
+			mask, seen := memo[op]
+			if !seen {
+				mask = c.fontEngine.LigatureMask(op, false)
+				memo[op] = mask
+			}
+			if mask != nil {
+				spans[x] = cellSpan{x, x + n, mask}
+				x += n
+				matched = true
+			}
+			break
+		}
+		if !matched {
+			x++
+		}
+	}
+	return spans
 }
 
 type PrefOption struct {
@@ -1320,7 +1770,7 @@ func (c *Canvas) RenderPreferencesModal(th *terminal.Theme, selectedIdx int, opt
 				value = "Saved"
 			}
 			value = truncateString(value, max(1, (modalW/2-40)/charW), "…")
-			valueX := rightX - (len([]rune(value))+2)*charW
+			valueX := rightX - (displayWidth(value)+2)*charW
 			c.fontEngine.DrawString(c.Pixels, c.Stride, valueX, textY, value, fg, rowBG, false)
 			c.fontEngine.DrawString(c.Pixels, c.Stride, rightX-charW, textY, ">", secondary, rowBG, false)
 		}
@@ -1456,36 +1906,6 @@ func (c *Canvas) RenderSearchBar(th *terminal.Theme, query string, matchIdx, tot
 	}
 
 	return barX, barY, barW, barH
-}
-
-func displayWidth(s string) int {
-	return utf8.RuneCountInString(s)
-}
-
-func truncateQueryEnd(q string, maxRunes int) string {
-	if maxRunes <= 0 {
-		return ""
-	}
-	runes := []rune(q)
-	if len(runes) <= maxRunes {
-		return q
-	}
-	return string(runes[len(runes)-maxRunes:])
-}
-
-func truncateString(s string, maxChars int, ellipsis string) string {
-	if maxChars <= 0 {
-		return ""
-	}
-	runes := []rune(s)
-	if len(runes) <= maxChars {
-		return s
-	}
-	eRunes := []rune(ellipsis)
-	if maxChars <= len(eRunes) {
-		return string(runes[:maxChars])
-	}
-	return string(runes[:maxChars-len(eRunes)]) + ellipsis
 }
 
 func (c *Canvas) prefRange(index, total, capacity int) {

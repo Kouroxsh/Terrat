@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/Kouroxsh/Terrat/internal/pty"
 	"github.com/Kouroxsh/Terrat/internal/terminal"
@@ -38,6 +39,34 @@ type Pane struct {
 	mu        sync.Mutex
 	exitState *os.ProcessState
 	exitCode  int
+	// lastCwd is the shell's working directory as last seen while it was
+	// alive. Once the shell exits its cwd is gone with it, and this is
+	// what reopening its tab or restoring its layout can still use.
+	lastCwd string
+}
+
+// noteCwd remembers a working directory seen while the shell was alive.
+func (t *Pane) noteCwd(dir string) {
+	if dir == "" {
+		return
+	}
+	t.mu.Lock()
+	t.lastCwd = dir
+	t.mu.Unlock()
+}
+
+// knownCwd is the shell's working directory now, or the last one seen
+// before it exited.
+func (t *Pane) knownCwd() string {
+	if t.PTY != nil {
+		if dir := t.PTY.GetCwd(); dir != "" {
+			t.noteCwd(dir)
+			return dir
+		}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.lastCwd
 }
 
 func (t *Pane) Done() <-chan struct{} {
@@ -105,6 +134,7 @@ func createPane(
 		cancel:   tabCancel,
 		exitCode: -1,
 		done:     make(chan struct{}),
+		lastCwd:  dir,
 	}
 	tab.wg.Add(4)
 	go func() {
@@ -133,10 +163,22 @@ func createPane(
 	go func() {
 		defer tab.wg.Done()
 		buf := make([]byte, 8192)
+		var cwdChecked time.Time
 		for {
 			n, readErr := tab.PTY.Read(buf)
 			if n > 0 {
 				_, _ = tab.Term.Write(buf[:n])
+				// After the grid write, so a finished command's
+				// captured output includes this chunk. A no-op
+				// while Rewind is off.
+				feedRewindPane(tab, buf[:n])
+				// Output usually follows a command, so this is when the
+				// shell may have changed directory. Throttled: a busy
+				// pane should not stat /proc for every chunk.
+				if time.Since(cwdChecked) > 250*time.Millisecond {
+					cwdChecked = time.Now()
+					tab.noteCwd(tab.PTY.GetCwd())
+				}
 				select {
 				case ptyDataNotifyCh <- id:
 				default:

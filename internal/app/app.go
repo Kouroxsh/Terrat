@@ -30,16 +30,31 @@ const (
 
 type App struct {
 	review       *review
-	savedLayout  string
 	pendingPaste string
 	pasteHost    string
 
-	config       *config.Config
-	win          *platform.Window
-	canvas       *render.Canvas
-	fontEngine   *render.FontEngine
-	activeTheme  *terminal.Theme
-	systemIsDark bool
+	config *config.Config
+	// reloader watches the config file for external edits; bindings is
+	// the resolved keybinding set currently in force. Both are set by
+	// NewApp; a nil reloader (tests) means saves go straight to disk.
+	reloader *config.Reloader
+	bindings *config.Bindings
+	// consumedPress records, by physical key (event Detail), how a key
+	// press was consumed, so its repeat and release are handled to
+	// match: a consumed press never reaches the PTY in any phase.
+	consumedPress map[uint8]consumedKey
+	// windowFocused mirrors the window's focus for the canvas cursor
+	// and DEC 1004 focus reporting. Windows start focused.
+	windowFocused bool
+	// syncPresentPending is set while a frame is held back by
+	// synchronized output (DEC 2026); the event loop presents it when
+	// the frame ends or ages out.
+	syncPresentPending bool
+	win                *platform.Window
+	canvas             *render.Canvas
+	fontEngine         *render.FontEngine
+	activeTheme        *terminal.Theme
+	systemIsDark       bool
 
 	tabs         []*Tab
 	activeTabIdx int
@@ -55,6 +70,7 @@ type App struct {
 	customCmd     []string
 
 	currentTitle  string
+	displayScale  float64
 	currentWidth  uint16
 	currentHeight uint16
 	charW         int
@@ -80,6 +96,12 @@ type App struct {
 	savedThemeID string
 
 	hoveredURL *render.URLRange
+	// hoveredLink is the OSC 8 hyperlink under the pointer, if any.
+	hoveredLink *terminal.Hyperlink
+	// mouseBtnHeld/mouseHeldBtn track a button reported to a pane
+	// under mouse tracking, for DEC 1002/1003 motion reports.
+	mouseBtnHeld bool
+	mouseHeldBtn int
 
 	// hudNotice is shown in the header instead of the size for a few seconds.
 	hudNotice      string
@@ -137,6 +159,18 @@ func NewApp(cfg *config.Config, initialTitle string, customCmd []string) (*App, 
 
 	win.SetOpacity(cfg.Opacity)
 
+	// On a scaled Wayland output the canvas is in physical pixels; scale
+	// the font by the same factor so text keeps its logical size.
+	displayScale := win.Scale()
+	if displayScale <= 0 {
+		displayScale = 1
+	}
+	if displayScale != 1 {
+		_ = fontEngine.SetFontSize(cfg.FontSize * displayScale)
+		initWidth = uint16(float64(initWidth)*displayScale + 0.5)
+		initHeight = uint16(float64(initHeight)*displayScale + 0.5)
+	}
+
 	canvas := render.NewCanvas(fontEngine)
 	canvas.Resize(int(initWidth), int(initHeight))
 
@@ -148,7 +182,16 @@ func NewApp(cfg *config.Config, initialTitle string, customCmd []string) (*App, 
 
 	ctx, cancel := context.WithCancel(context.Background())
 
+	reloader, reloadErr := config.NewReloader(cfg)
+	if reloadErr != nil {
+		// The reloader still works, with default bindings; fixing the
+		// file is picked up by Poll. Say why once, here.
+		fmt.Fprintf(os.Stderr, "terrat: keybindings: %v (using defaults)\n", reloadErr)
+	}
+
 	app := &App{
+		reloader:         reloader,
+		windowFocused:    true,
 		config:           cfg,
 		win:              win,
 		canvas:           canvas,
@@ -161,6 +204,7 @@ func NewApp(cfg *config.Config, initialTitle string, customCmd []string) (*App, 
 		nextTabID:        1,
 		customCmd:        customCmd,
 		currentTitle:     initialTitle,
+		displayScale:     displayScale,
 		currentWidth:     initWidth,
 		currentHeight:    initHeight,
 		charW:            fontEngine.CharWidth(),
@@ -177,7 +221,22 @@ func NewApp(cfg *config.Config, initialTitle string, customCmd []string) (*App, 
 		cancel:           cancel,
 	}
 
-	if !app.restoreLayout() {
+	if reloader != nil {
+		app.setKeybindings(reloader.Bindings())
+	}
+	restored, runInfo, _, sessionErr := app.sessionStartup()
+	switch {
+	case sessionErr != nil:
+		fmt.Fprintf(os.Stderr, "terrat: session restore: %v\n", sessionErr)
+		app.showNotice("Could not restore the saved session")
+	case app.sessionSecondInstance():
+		app.showNotice("Another Terrat window owns the saved session; not restoring")
+	case restored && runInfo.Crashed:
+		app.showNotice("Recovered the session from a crashed run")
+	case restored:
+		app.showNotice("Session restored")
+	}
+	if !restored {
 		if err := app.openTab("", customCmd...); err != nil {
 			app.Close()
 			return nil, fmt.Errorf("starting shell PTY: %w", err)
@@ -201,6 +260,16 @@ func (a *App) isAltScreen() bool {
 		return t.IsAlt()
 	}
 	return false
+}
+
+// saveConfig persists the current config. Saves go through the
+// reloader so the app's own writes are not mistaken for external
+// edits; without a reloader (tests) it writes directly.
+func (a *App) saveConfig() error {
+	if a.reloader != nil {
+		return a.reloader.Save(a.config)
+	}
+	return config.Save(a.config)
 }
 
 func (a *App) reportTabError(err error) {
@@ -236,6 +305,7 @@ func (a *App) createPane(r Rect, dir string, cmd ...string) (*Pane, error) {
 	p.Term.SetOutputTracking(a.config != nil && a.config.Rewind)
 	a.nextPaneID++
 	a.paneByID[p.ID] = p
+	a.registerRewindPane(p)
 	return p, nil
 }
 
@@ -396,11 +466,23 @@ func (a *App) focusPane(p *Pane) {
 	}
 	a.review = nil
 	a.pendingPaste = ""
+	// A pane hidden by another pane's zoom cannot take the keyboard:
+	// focusing it ends the zoom so what is typed is what is seen.
+	if t.zoomed != nil && t.zoomed != p {
+		t.zoomed = nil
+		if t == a.activeTab() {
+			a.rects, a.gaps = a.paneLayout(t, a.contentRect())
+		}
+	}
 	t.focused = p
 	a.isSelecting = false
 	a.isDraggingScrollbar = false
 	a.dragScrollDelta = 0
 	a.hoveredURL = nil
+	a.hoveredLink = nil
+	if a.canvas != nil {
+		a.canvas.SetHoveredLink("", "")
+	}
 	a.activeTermPtr.Store(p.Term)
 	a.syncActiveGeometry()
 	title := p.Title
@@ -439,6 +521,11 @@ func (a *App) splitFocused(dir SplitDir) {
 		return
 	}
 	cur := t.focused
+	if t.zoomed != nil {
+		// Splitting ends the zoom: the new pane must be visible.
+		t.zoomed = nil
+		a.relayout()
+	}
 	r, ok := a.rects[cur]
 	if !ok {
 		return
@@ -468,6 +555,11 @@ func (a *App) closePane(p *Pane) {
 	if t == nil {
 		return
 	}
+	if len(t.panes()) == 1 {
+		// Closing the last pane closes the tab; remember it for reopen.
+		a.recordClosedTab(t, a.tabIndexOf(t))
+	}
+	a.forgetRewindPane(p)
 	p.Close()
 	delete(a.paneByID, p.ID)
 	delete(a.paneTab, p)
@@ -491,8 +583,10 @@ func (a *App) closeTab(idx int) {
 		return
 	}
 	t := a.tabs[idx]
+	a.recordClosedTab(t, idx)
 	code := -1
 	for _, p := range t.panes() {
+		a.forgetRewindPane(p)
 		p.Close()
 		delete(a.paneByID, p.ID)
 		delete(a.paneTab, p)
@@ -536,7 +630,10 @@ func (a *App) applyZoom(action platform.ActionType) {
 	case platform.ActionZoomOut:
 		changed = a.fontEngine.ZoomOut()
 	case platform.ActionZoomReset:
-		changed = a.fontEngine.ZoomReset()
+		target := 13.0 * a.displayScale
+		if a.fontEngine.FontSize() != target {
+			changed = a.fontEngine.SetFontSize(target) == nil
+		}
 	}
 	if !changed {
 		return
@@ -548,8 +645,8 @@ func (a *App) applyZoom(action platform.ActionType) {
 	a.canvas.Resize(int(a.currentWidth), int(a.currentHeight))
 	a.relayout()
 
-	a.config.FontSize = a.fontEngine.FontSize()
-	_ = config.Save(a.config)
+	a.config.FontSize = a.fontEngine.FontSize() / a.displayScale
+	_ = a.saveConfig()
 
 	if a.isSearchOpen {
 		a.updateSearchMatches()
@@ -679,14 +776,57 @@ func (a *App) scrollToActiveMatch() {
 	}
 }
 
+// syncOutputTimeout bounds how long synchronized output (DEC 2026)
+// may hold a frame back before it is presented anyway, so a program
+// that starts a frame and dies cannot freeze the window.
+const syncOutputTimeout = 150 * time.Millisecond
+
 func (a *App) renderScreen(cursorBlink bool) {
 	if a.welcome != nil && a.win != nil {
 		a.renderWelcome()
 		return
 	}
+	// While any visible pane is mid-frame under synchronized output,
+	// keep showing the last complete frame. The event loop presents
+	// the held frame when the mode clears or the timeout passes (see
+	// presentSyncFrame); composing into the canvas is deferred too, so
+	// the pixels Blit would show stay the last complete frame.
+	if a.syncOutputHeld() {
+		a.syncPresentPending = true
+		return
+	}
+	a.syncPresentPending = false
 	if a.composeScreen(cursorBlink) && a.win != nil {
 		a.win.Blit(a.canvas.Pixels, a.currentWidth, a.currentHeight)
 	}
+}
+
+// syncOutputHeld reports whether a visible pane of the active tab is
+// holding a synchronized-output frame that has not aged out yet.
+func (a *App) syncOutputHeld() bool {
+	t := a.activeTab()
+	if t == nil || a.review != nil {
+		return false
+	}
+	for _, p := range t.visiblePanes() {
+		if p.Term.SynchronizedOutput() && !p.Term.SynchronizedOutputExpired(syncOutputTimeout) {
+			return true
+		}
+	}
+	return false
+}
+
+// presentSyncFrame presents a frame held back by synchronized output
+// once no visible pane is holding it any more, or it has aged out.
+// The event loop calls it on a short ticker while a frame is pending.
+func (a *App) presentSyncFrame(cursorBlink bool) {
+	if !a.syncPresentPending {
+		return
+	}
+	if a.syncOutputHeld() {
+		return
+	}
+	a.renderScreen(cursorBlink)
 }
 
 // composeScreen draws the terminal into the canvas without showing it. It
@@ -727,7 +867,7 @@ func (a *App) composeScreen(cursorBlink bool) bool {
 		a.renderReview()
 		return true
 	}
-	panes := t.panes()
+	panes := t.visiblePanes()
 	for _, p := range panes {
 		if p != focused {
 			a.canvas.RenderPane(p.Term, a.paneView(p, false), cursorBlink, nil, 0, nil, "", nil)
@@ -885,15 +1025,111 @@ func (a *App) updateScrollbar(eventY int) {
 	a.triggerRedraw()
 }
 
+// pollConfigReload adopts an external config edit, if the file
+// changed since the last poll. A bad edit keeps the last good config
+// and is reported once, by the reloader.
+func (a *App) pollConfigReload() {
+	if a.reloader == nil {
+		return
+	}
+	changed, err := a.reloader.Poll()
+	if err != nil {
+		a.showNotice("Config reload: " + err.Error())
+		return
+	}
+	if !changed {
+		return
+	}
+	a.applyReloadedConfig(a.reloader.Config(), a.reloader.Bindings())
+	a.showNotice("Config reloaded")
+}
+
+// applyReloadedConfig swaps in a freshly loaded config and bindings
+// and reapplies everything the running window shows: theme, opacity,
+// font size, Rewind, diagnostics and ghost text, and the session
+// opt-ins. Shell choice applies to new panes only.
+func (a *App) applyReloadedConfig(cfg *config.Config, bindings *config.Bindings) {
+	old := a.config
+	a.config = cfg
+	a.setKeybindings(bindings)
+	if cfg.Theme != old.Theme {
+		a.savedThemeID = cfg.Theme
+		a.activeTheme = terminal.ResolveTheme(cfg.Theme, a.systemIsDark)
+		for _, p := range a.paneByID {
+			p.Term.SetTheme(a.activeTheme)
+		}
+	}
+	if cfg.Opacity != old.Opacity && a.win != nil {
+		a.win.SetOpacity(cfg.Opacity)
+	}
+	if cfg.FontSize != old.FontSize {
+		if err := a.fontEngine.SetFontSize(cfg.FontSize * a.displayScale); err == nil {
+			a.charW = a.fontEngine.CharWidth()
+			a.charH = a.fontEngine.CharHeight()
+			a.canvas.Resize(int(a.currentWidth), int(a.currentHeight))
+			a.relayout()
+		}
+	}
+	if cfg.Rewind != old.Rewind {
+		a.setRewind(cfg.Rewind)
+	}
+	if cfg.Diagnostics != old.Diagnostics {
+		if !cfg.Diagnostics {
+			a.activeDiag = nil
+		} else {
+			a.updateDiagnostics()
+		}
+	}
+	if cfg.GhostText != old.GhostText {
+		if !cfg.GhostText {
+			a.activeGhostText = ""
+		} else {
+			a.updateGhostText()
+		}
+	}
+	if cfg.RestoreLayout != old.RestoreLayout {
+		if err := a.sessionEnabledChanged(cfg.RestoreLayout); err != nil {
+			a.showNotice("Session save failed: " + err.Error())
+		}
+	}
+	a.triggerRedraw()
+}
+
+// drainClipboardRequests applies queued OSC 52 requests from a pane.
+// A set request puts its text on the window clipboard (the primary
+// selection is left alone; OSC 52 selections other than "c" are
+// treated the same, as the window has one clipboard to offer).
+// A query is deliberately never answered: replying would hand the
+// clipboard to whatever program asked, and the window offers no
+// synchronous clipboard read to answer with anyway. Programs that
+// need the clipboard can ask the user to paste.
+func (a *App) drainClipboardRequests(p *Pane) {
+	if p == nil || p.Term == nil || a.win == nil {
+		return
+	}
+	for _, req := range p.Term.DrainClipboardRequests() {
+		if req.Query {
+			continue
+		}
+		a.win.SetClipboard(req.Data)
+	}
+}
+
 func (a *App) ExitCode() int {
 	return a.exitCode
 }
 
 func (a *App) Close() {
 	a.closeOnce.Do(func() {
-		if a.config != nil {
-			a.saveLayout()
+		// Final session save and clean-exit mark while the panes are
+		// still alive; their working directories feed the snapshot.
+		if err := a.sessionShutdown(); err != nil {
+			fmt.Fprintf(os.Stderr, "terrat: session save: %v\n", err)
 		}
+		a.releaseSessionWire()
+		a.releaseRewindWire()
+		a.releasePaneOps()
+		a.releaseKeybindings()
 		if a.cancel != nil {
 			a.cancel()
 		}
@@ -933,6 +1169,13 @@ func (a *App) Run() error {
 	defer sample.Stop()
 	save := time.NewTicker(3 * time.Second)
 	defer save.Stop()
+	// Config hot reload: Poll only stats the file until it changes.
+	configPoll := time.NewTicker(500 * time.Millisecond)
+	defer configPoll.Stop()
+	// Presents frames held by synchronized output once they end or
+	// age out; idle-cheap because presentSyncFrame checks a flag.
+	syncPresent := time.NewTicker(16 * time.Millisecond)
+	defer syncPresent.Stop()
 	a.refreshHosts()
 
 	var autoScrollTicker *time.Ticker
@@ -988,6 +1231,7 @@ func (a *App) Run() error {
 
 			select {
 			case <-a.ctx.Done():
+				a.Close()
 				return nil
 
 			case paneID := <-a.tabExitNotifyCh:
@@ -1005,6 +1249,7 @@ func (a *App) Run() error {
 						return
 					}
 					a.capture(p, time.Now(), false)
+					a.drainClipboardRequests(p)
 					t := a.paneTab[p]
 					if t == a.activeTab() {
 						redrawNeeded = true
@@ -1058,14 +1303,29 @@ func (a *App) Run() error {
 					if p.history.dirty {
 						a.capture(p, now, false)
 					}
+					a.captureRewindScreen(p, now, false)
+					a.drainClipboardRequests(p)
 				}
 				continue
-			case <-save.C:
-				a.saveLayout()
+			case now := <-save.C:
+				a.sessionTick(now)
+				if err := a.sessionTakeError(); err != nil {
+					a.showNotice("Session save failed: " + err.Error())
+				}
+				if err := a.rewindTakeError(); err != nil {
+					a.showNotice("Rewind capture failed: " + err.Error())
+				}
+				continue
+			case <-configPoll.C:
+				a.pollConfigReload()
+				continue
+			case <-syncPresent.C:
+				a.presentSyncFrame(cursorBlink)
 				continue
 			case <-cursorTicker.C:
 				a.refreshHosts()
 				cursorBlink = !cursorBlink
+				a.canvas.SetBlinkPhase(cursorBlink)
 				a.triggerRedraw()
 				continue
 
@@ -1089,12 +1349,17 @@ func (a *App) Run() error {
 
 			case ev, ok = <-xEventCh:
 				if !ok {
+					a.Close()
 					return nil
 				}
 			}
 		}
 
 		if shouldExit := a.handleEvent(ev, &pendingEvent, xEventCh); shouldExit {
+			// Close here, not only via main's defer: main exits with
+			// os.Exit, which does not run deferred calls, and the
+			// session's clean-exit mark must land.
+			a.Close()
 			return nil
 		}
 

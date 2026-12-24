@@ -1,10 +1,11 @@
 package terminal
 
 import (
+	"encoding/base64"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -44,6 +45,7 @@ type Terminal struct {
 
 	altLines [][]Cell
 	isAlt    bool
+	altVia   int // DEC mode that entered the alternate screen: 47, 1047 or 1049
 
 	bracketedPaste bool
 
@@ -51,41 +53,57 @@ type Terminal struct {
 	wrapNext      bool
 	savedWrapNext bool
 
-	cursorX        int
-	cursorY        int
-	cursorVisible  bool
-	savedX         int
-	savedY         int
-	savedFG        Color
-	savedBG        Color
-	savedFGKind    ColorKind
-	savedBGKind    ColorKind
-	savedFGIdx     int
-	savedBGIdx     int
-	savedBold      bool
-	savedUnderline bool
-	savedInverse   bool
+	cursorX       int
+	cursorY       int
+	cursorVisible bool
+	cursorStyle   CursorStyle
+	saved         savedCursor
 
-	currFG        Color
-	currBG        Color
-	currFGKind    ColorKind
-	currBGKind    ColorKind
-	currFGIdx     int
-	currBGIdx     int
-	currBold      bool
-	currUnderline bool
-	currInverse   bool
+	currFG             Color
+	currBG             Color
+	currFGKind         ColorKind
+	currBGKind         ColorKind
+	currFGIdx          int
+	currBGIdx          int
+	currBold           bool
+	currDim            bool
+	currItalic         bool
+	currBlink          bool
+	currInverse        bool
+	currStrikethrough  bool
+	currUnderlineStyle UnderlineStyle
+	currULColor        Color
+	currULKind         ColorKind
+	currULIdx          int
+	currLink           *Hyperlink
+
+	originMode   bool
+	insertMode   bool
+	lineFeedMode bool
+
+	g             [4]rune // G0..G3 charset designations
+	gl            int     // charset mapped into GL (SI/SO, LS2/LS3)
+	singleShift   int     // pending SS2/SS3 set + 1, 0 for none
+	charsetTarget int     // set being designated by ESC ( ) * +
 
 	scrollTop    int
 	scrollBottom int
 
-	appCursor     bool
-	mouseTracking bool
-	mouseSGR      bool
+	appCursor      bool
+	mouse1000      bool
+	mouse1002      bool
+	mouse1003      bool
+	mouseSGR       bool
+	mouseURXVT     bool
+	mouseUTF8      bool
+	focusReporting bool
+	syncOutput     bool
+	syncStart      time.Time
+	kittyStack     []int
 
 	state       parserState
 	pendingUTF8 []byte
-	csiParams   []string
+	csiRaw      string
 	csiPrivate  bool
 	csiLeader   rune
 
@@ -93,8 +111,14 @@ type Terminal struct {
 	oscBuffer        []rune
 
 	title        string
+	iconTitle    string
+	titleStack   []string
+	iconStack    []string
 	TitleChan    chan string
 	ResponseChan chan []byte
+	// ClipboardChan queues OSC 52 requests for the app; see
+	// DrainClipboardRequests. Queries are queued, never auto-answered.
+	ClipboardChan chan ClipboardRequest
 
 	sel Selection
 
@@ -118,12 +142,13 @@ func New(cols, rows int) *Terminal {
 		theme:         th,
 		currFG:        ColorDefaultFG,
 		currBG:        ColorDefaultBG,
-		savedFG:       ColorDefaultFG,
-		savedBG:       ColorDefaultBG,
+		saved:         savedCursor{fg: ColorDefaultFG, bg: ColorDefaultBG, g: [4]rune{'B', 'B', 'B', 'B'}},
+		g:             [4]rune{'B', 'B', 'B', 'B'},
 		scrollTop:     0,
 		scrollBottom:  rows - 1,
 		TitleChan:     make(chan string, 16),
 		ResponseChan:  make(chan []byte, 16),
+		ClipboardChan: make(chan ClipboardRequest, 16),
 	}
 
 	t.lines = make([][]Cell, rows)
@@ -248,7 +273,7 @@ func (t *Terminal) AppCursor() bool {
 func (t *Terminal) MouseTracking() bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.mouseTracking
+	return t.mouseModeLocked() != MouseModeNone
 }
 
 func (t *Terminal) MouseSGR() bool {
@@ -602,6 +627,7 @@ func (t *Terminal) SetTheme(theme *Theme) {
 	remapCell := func(cell *Cell) {
 		cell.FG = remap(cell.FG, cell.FGKind, int(cell.FGIdx))
 		cell.BG = remap(cell.BG, cell.BGKind, int(cell.BGIdx))
+		cell.UnderlineColor = remap(cell.UnderlineColor, cell.UnderlineColorKind, int(cell.UnderlineColorIdx))
 	}
 
 	for r := range t.lines {
@@ -620,8 +646,10 @@ func (t *Terminal) SetTheme(theme *Theme) {
 		}
 	}
 
-	t.savedFG = remap(t.savedFG, t.savedFGKind, t.savedFGIdx)
-	t.savedBG = remap(t.savedBG, t.savedBGKind, t.savedBGIdx)
+	t.saved.fg = remap(t.saved.fg, t.saved.fgKind, t.saved.fgIdx)
+	t.saved.bg = remap(t.saved.bg, t.saved.bgKind, t.saved.bgIdx)
+	t.saved.ulColor = remap(t.saved.ulColor, t.saved.ulKind, t.saved.ulIdx)
+	t.currULColor = remap(t.currULColor, t.currULKind, t.currULIdx)
 }
 
 func (t *Terminal) ansi256(index int) Color {
@@ -841,14 +869,14 @@ func (t *Terminal) Resize(newCols, newRows int) {
 	// alt-screen program started.
 	mainX, mainY := t.cursorX, t.cursorY
 	if t.isAlt {
-		mainX, mainY = t.savedX, t.savedY
+		mainX, mainY = t.saved.x, t.saved.y
 	}
 	newScrollback, newScrollbackWrapped, newLines, newLinesWrapped, newMainX, newMainY := reflowMain(
 		t.scrollback, t.scrollbackWrapped, t.lines, t.linesWrapped,
 		mainX, mainY, newCols, newRows, t.maxHistory,
 	)
 	if t.isAlt {
-		t.savedX, t.savedY = newMainX, newMainY
+		t.saved.x, t.saved.y = newMainX, newMainY
 	}
 
 	altLines := logicalLines(t.altLines, t.altWrapped)
@@ -1091,7 +1119,14 @@ func (t *Terminal) processRune(r rune) {
 			t.state = stateEscape
 		case '\n':
 			t.lineFeed()
+			if t.lineFeedMode {
+				t.cursorX = 0
+			}
 			t.wrapNext = false
+		case '\x0e': // SO: map G1 into GL
+			t.gl = 1
+		case '\x0f': // SI: map G0 into GL
+			t.gl = 0
 		case '\v', '\f':
 
 			t.lineFeed()
@@ -1123,7 +1158,7 @@ func (t *Terminal) processRune(r rune) {
 		switch r {
 		case '[':
 			t.state = stateCSI
-			t.csiParams = t.csiParams[:0]
+			t.csiRaw = ""
 			t.csiPrivate = false
 			t.csiLeader = 0
 			t.csiIntermediates = ""
@@ -1134,7 +1169,25 @@ func (t *Terminal) processRune(r rune) {
 			// DCS / SOS / PM / APC: swallow the payload up to the string terminator.
 			t.state = stateOSCDiscard
 		case '(', ')', '*', '+':
+			t.charsetTarget = int(r - '(')
 			t.state = stateCharset
+		case '$':
+			// Multibyte charset designation (ESC $ ( C and kin):
+			// swallow it; those charsets are not translated.
+			t.charsetTarget = -1
+			t.state = stateCharset
+		case 'n': // LS2
+			t.gl = 2
+			t.state = stateNormal
+		case 'o': // LS3
+			t.gl = 3
+			t.state = stateNormal
+		case 'N': // SS2
+			t.singleShift = 3
+			t.state = stateNormal
+		case 'O': // SS3
+			t.singleShift = 4
+			t.state = stateNormal
 		case '7':
 			t.saveCursor()
 			t.state = stateNormal
@@ -1151,6 +1204,18 @@ func (t *Terminal) processRune(r rune) {
 		}
 
 	case stateCharset:
+		if r >= 0x20 && r <= 0x2f {
+			// Intermediate byte of a multi-byte designation; the
+			// final byte still designates the set.
+			return
+		}
+		if t.charsetTarget < 0 && r >= '(' && r <= '+' {
+			// ESC $ ( C: the set selector follows the '$'.
+			return
+		}
+		if r >= 0x30 && r <= 0x7e && t.charsetTarget >= 0 {
+			t.g[t.charsetTarget] = r
+		}
 		t.state = stateNormal
 
 	case stateCSI:
@@ -1162,7 +1227,8 @@ func (t *Terminal) processRune(r rune) {
 			t.state = stateNormal
 			return
 		}
-		if r == '?' || r == '>' || r == '=' {
+		if (r == '?' || r == '>' || r == '=' || r == '<') &&
+			t.csiLeader == 0 && t.csiRaw == "" && t.csiIntermediates == "" {
 			t.csiLeader = r
 			if r == '?' {
 				t.csiPrivate = true
@@ -1170,16 +1236,8 @@ func (t *Terminal) processRune(r rune) {
 			return
 		}
 		if (r >= '0' && r <= '9') || r == ';' || r == ':' {
-			if len(t.csiParams) == 0 {
-				t.csiParams = append(t.csiParams, "")
-			}
-			last := len(t.csiParams) - 1
-			if r == ';' || r == ':' {
-				if len(t.csiParams) < 32 {
-					t.csiParams = append(t.csiParams, "")
-				}
-			} else if len(t.csiParams[last]) < 16 {
-				t.csiParams[last] += string(r)
+			if len(t.csiRaw) < 512 {
+				t.csiRaw += string(r)
 			}
 			return
 		}
@@ -1205,7 +1263,13 @@ func (t *Terminal) processRune(r rune) {
 		case '\x1b':
 			t.state = stateOSCEscape
 		default:
-			if len(t.oscBuffer) < 4096 {
+			limit := 4096
+			if len(t.oscBuffer) >= 3 && t.oscBuffer[0] == '5' &&
+				t.oscBuffer[1] == '2' && t.oscBuffer[2] == ';' {
+				// Clipboard payloads are legitimately larger.
+				limit = 256 * 1024
+			}
+			if len(t.oscBuffer) < limit {
 				t.oscBuffer = append(t.oscBuffer, r)
 			} else {
 				t.oscBuffer = nil
@@ -1243,6 +1307,7 @@ func (t *Terminal) processRune(r rune) {
 }
 
 func (t *Terminal) putChar(r rune) {
+	r = t.translateCharset(r)
 	w := RuneWidth(r)
 	if w == 0 {
 		if IsZeroWidthAttachable(r) {
@@ -1275,31 +1340,56 @@ func (t *Terminal) putChar(r rune) {
 	}
 
 	if t.cursorY >= 0 && t.cursorY < t.rows && t.cursorX >= 0 && t.cursorX < t.cols {
+		if t.insertMode {
+			row := grid[t.cursorY]
+			for c := t.cols - 1; c >= t.cursorX+w; c-- {
+				row[c] = row[c-w]
+			}
+			for c := t.cursorX; c < t.cursorX+w && c < t.cols; c++ {
+				row[c] = t.emptyCell()
+			}
+			t.fixRowWide(row)
+		}
 		if c := grid[t.cursorY][t.cursorX]; c.Continuation || c.Wide {
 			t.clearWidePairAt(grid, t.cursorY, t.cursorX)
 		}
 		grid[t.cursorY][t.cursorX] = Cell{
-			Char:      r,
-			FG:        t.currFG,
-			BG:        t.currBG,
-			FGKind:    t.currFGKind,
-			BGKind:    t.currBGKind,
-			FGIdx:     int16(t.currFGIdx),
-			BGIdx:     int16(t.currBGIdx),
-			Bold:      t.currBold,
-			Underline: t.currUnderline,
-			Inverse:   t.currInverse,
-			Wide:      w == 2,
+			Char:               r,
+			FG:                 t.currFG,
+			BG:                 t.currBG,
+			FGKind:             t.currFGKind,
+			BGKind:             t.currBGKind,
+			FGIdx:              int16(t.currFGIdx),
+			BGIdx:              int16(t.currBGIdx),
+			Bold:               t.currBold,
+			Dim:                t.currDim,
+			Italic:             t.currItalic,
+			Blink:              t.currBlink,
+			Underline:          t.currUnderlineStyle != UnderlineStyleNone,
+			Inverse:            t.currInverse,
+			Strikethrough:      t.currStrikethrough,
+			UnderlineStyle:     t.currUnderlineStyle,
+			UnderlineColor:     t.currULColor,
+			UnderlineColorKind: t.currULKind,
+			UnderlineColorIdx:  int16(t.currULIdx),
+			Link:               t.currLink,
+			Wide:               w == 2,
 		}
 		if w == 2 && t.cursorX+1 < t.cols {
 			grid[t.cursorY][t.cursorX+1] = Cell{
-				Continuation: true,
-				FG:           t.currFG,
-				BG:           t.currBG,
-				FGKind:       t.currFGKind,
-				BGKind:       t.currBGKind,
-				FGIdx:        int16(t.currFGIdx),
-				BGIdx:        int16(t.currBGIdx),
+				Continuation:       true,
+				FG:                 t.currFG,
+				BG:                 t.currBG,
+				FGKind:             t.currFGKind,
+				BGKind:             t.currBGKind,
+				FGIdx:              int16(t.currFGIdx),
+				BGIdx:              int16(t.currBGIdx),
+				Underline:          t.currUnderlineStyle != UnderlineStyleNone,
+				UnderlineStyle:     t.currUnderlineStyle,
+				UnderlineColor:     t.currULColor,
+				UnderlineColorKind: t.currULKind,
+				UnderlineColorIdx:  int16(t.currULIdx),
+				Link:               t.currLink,
 			}
 		}
 	}
@@ -1452,25 +1542,50 @@ func (t *Terminal) reverseIndex() {
 	}
 }
 
+// savedCursor is the DECSC/DECSET 1048 save slot: position, rendition,
+// charsets and origin mode.
+type savedCursor struct {
+	x, y     int
+	wrapNext bool
+	fg, bg   Color
+	fgKind   ColorKind
+	bgKind   ColorKind
+	fgIdx    int
+	bgIdx    int
+	bold     bool
+	dim      bool
+	italic   bool
+	blink    bool
+	inverse  bool
+	strike   bool
+	ulStyle  UnderlineStyle
+	ulColor  Color
+	ulKind   ColorKind
+	ulIdx    int
+	g        [4]rune
+	gl       int
+	origin   bool
+}
+
 func (t *Terminal) saveCursor() {
-	t.savedX = t.cursorX
-	t.savedY = t.cursorY
-	t.savedWrapNext = t.wrapNext
-	t.savedFG = t.currFG
-	t.savedBG = t.currBG
-	t.savedFGKind = t.currFGKind
-	t.savedBGKind = t.currBGKind
-	t.savedFGIdx = t.currFGIdx
-	t.savedBGIdx = t.currBGIdx
-	t.savedBold = t.currBold
-	t.savedUnderline = t.currUnderline
-	t.savedInverse = t.currInverse
+	t.saved = savedCursor{
+		x: t.cursorX, y: t.cursorY, wrapNext: t.wrapNext,
+		fg: t.currFG, bg: t.currBG,
+		fgKind: t.currFGKind, bgKind: t.currBGKind,
+		fgIdx: t.currFGIdx, bgIdx: t.currBGIdx,
+		bold: t.currBold, dim: t.currDim, italic: t.currItalic,
+		blink: t.currBlink, inverse: t.currInverse, strike: t.currStrikethrough,
+		ulStyle: t.currUnderlineStyle, ulColor: t.currULColor,
+		ulKind: t.currULKind, ulIdx: t.currULIdx,
+		g: t.g, gl: t.gl, origin: t.originMode,
+	}
 }
 
 func (t *Terminal) restoreCursor() {
-	t.cursorX = t.savedX
-	t.cursorY = t.savedY
-	t.wrapNext = t.savedWrapNext
+	sv := t.saved
+	t.cursorX = sv.x
+	t.cursorY = sv.y
+	t.wrapNext = sv.wrapNext
 	if t.cursorX >= t.cols {
 		t.cursorX = t.cols - 1
 	}
@@ -1483,32 +1598,78 @@ func (t *Terminal) restoreCursor() {
 	if t.cursorY < 0 {
 		t.cursorY = 0
 	}
-	t.currFG = t.savedFG
-	t.currBG = t.savedBG
-	t.currFGKind = t.savedFGKind
-	t.currBGKind = t.savedBGKind
-	t.currFGIdx = t.savedFGIdx
-	t.currBGIdx = t.savedBGIdx
-	t.currBold = t.savedBold
-	t.currUnderline = t.savedUnderline
-	t.currInverse = t.savedInverse
+	t.currFG, t.currBG = sv.fg, sv.bg
+	t.currFGKind, t.currBGKind = sv.fgKind, sv.bgKind
+	t.currFGIdx, t.currBGIdx = sv.fgIdx, sv.bgIdx
+	t.currBold, t.currDim, t.currItalic = sv.bold, sv.dim, sv.italic
+	t.currBlink, t.currInverse, t.currStrikethrough = sv.blink, sv.inverse, sv.strike
+	t.currUnderlineStyle = sv.ulStyle
+	t.currULColor, t.currULKind, t.currULIdx = sv.ulColor, sv.ulKind, sv.ulIdx
+	// A zero designation means the slot was never saved (zero value);
+	// keep the live charsets rather than blanking them.
+	if sv.g[0] != 0 {
+		t.g = sv.g
+		t.gl = sv.gl
+	}
+	t.originMode = sv.origin
+}
+
+// csiParam is one semicolon-separated CSI parameter with its colon
+// sub-parameters, so forms like 38:2::r:g:b and 4:3 survive parsing
+// alongside the semicolon forms.
+type csiParam struct {
+	val  int
+	has  bool
+	subs []csiSub
+}
+
+type csiSub struct {
+	val int
+	has bool
+}
+
+func parseCSINum(text string) (int, bool) {
+	if text == "" {
+		return 0, false
+	}
+	n := 0
+	for _, r := range text {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+		n = n*10 + int(r-'0')
+		if n > 1000000 {
+			n = 1000000
+		}
+	}
+	return n, true
+}
+
+func parseCSIParams(raw string) []csiParam {
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ";")
+	if len(parts) > 32 {
+		parts = parts[:32]
+	}
+	params := make([]csiParam, len(parts))
+	for i, part := range parts {
+		fields := strings.Split(part, ":")
+		params[i].val, params[i].has = parseCSINum(fields[0])
+		for _, f := range fields[1:] {
+			v, has := parseCSINum(f)
+			params[i].subs = append(params[i].subs, csiSub{val: v, has: has})
+		}
+	}
+	return params
 }
 
 func (t *Terminal) executeCSI(cmd rune) {
-	var argBuffer [32]int
-	args := argBuffer[:len(t.csiParams)]
-	for i, p := range t.csiParams {
-		val, _ := strconv.Atoi(p)
-		args[i] = val
-	}
-
-	// Ignore sequences with a private leader that we do not implement, instead
-	// of mis-executing them (CSI ? u, CSI > 4 ; 1 m, CSI = ... c).
-	if t.csiLeader == '=' || (t.csiLeader == '>' && cmd != 'c') {
-		return
-	}
-	if t.csiPrivate && cmd != 'h' && cmd != 'l' && cmd != 'n' && cmd != 'J' && cmd != 'K' {
-		return
+	params := parseCSIParams(t.csiRaw)
+	args := make([]int, len(params))
+	for i, param := range params {
+		args[i] = param.val
 	}
 
 	arg := func(idx, defaultVal int) int {
@@ -1516,6 +1677,72 @@ func (t *Terminal) executeCSI(cmd rune) {
 			return args[idx]
 		}
 		return defaultVal
+	}
+
+	// Sequences with intermediate bytes: only DECSCUSR and DECRQM are
+	// implemented; anything else (DECSTR, DECSCL, ...) is ignored
+	// rather than mis-executed as its final byte.
+	// A stray space before h/l is tolerated as a plain mode set.
+	if t.csiIntermediates != "" &&
+		!(t.csiIntermediates == " " && (cmd == 'h' || cmd == 'l')) {
+		switch {
+		case t.csiIntermediates == " " && cmd == 'q' && t.csiLeader == 0:
+			if style := arg(0, 0); style <= 6 {
+				t.cursorStyle = CursorStyle(style)
+			}
+		case t.csiIntermediates == "$" && cmd == 'p' &&
+			(t.csiLeader == 0 || t.csiLeader == '?'):
+			t.answerDECRQM(t.csiLeader == '?', args)
+		}
+		return
+	}
+
+	// Leader sequences: Kitty keyboard, DA2, DEC private modes. Plain
+	// CSI s / CSI u (SCO save/restore) have no leader and fall through.
+	switch t.csiLeader {
+	case '>':
+		switch cmd {
+		case 'c':
+			if arg(0, 0) == 0 {
+				// Secondary DA: VT220 class, matching DA1.
+				t.sendResponse([]byte("\x1b[>1;10;0c"))
+			}
+		case 'u':
+			t.kittyPush(arg(0, 0))
+		}
+		return
+	case '<':
+		if cmd == 'u' {
+			t.kittyPop(arg(0, 1))
+		}
+		return
+	case '=':
+		if cmd == 'u' {
+			t.kittySet(arg(0, 0), arg(1, 1))
+		}
+		return
+	case '?':
+		switch cmd {
+		case 'h', 'l':
+			for _, mode := range args {
+				t.setDECMode(mode, cmd == 'h')
+			}
+			return
+		case 'u':
+			t.sendResponse([]byte(fmt.Sprintf("\x1b[?%du", t.KittyKeyboardFlagsLocked())))
+			return
+		case 'n':
+			if arg(0, 0) == 6 {
+				// DECXCPR: extended cursor position report.
+				t.sendResponse([]byte(fmt.Sprintf("\x1b[?%d;%d;1R",
+					t.reportRow(), t.cursorX+1)))
+			}
+			return
+		case 'J', 'K':
+			// Selective erase: fall through to the plain erase.
+		default:
+			return
+		}
 	}
 
 	grid := t.activeGrid()
@@ -1527,6 +1754,20 @@ func (t *Terminal) executeCSI(cmd rune) {
 		t.wrapNext = false
 	}
 
+	// In origin mode the cursor is confined to the scroll region.
+	minY, maxY := 0, t.rows-1
+	if t.originMode {
+		minY, maxY = t.scrollTop, t.scrollBottom
+	}
+	clampY := func() {
+		if t.cursorY < minY {
+			t.cursorY = minY
+		}
+		if t.cursorY > maxY {
+			t.cursorY = maxY
+		}
+	}
+
 	switch cmd {
 	case 'A':
 		n := arg(0, 1)
@@ -1534,9 +1775,7 @@ func (t *Terminal) executeCSI(cmd rune) {
 			n = t.rows
 		}
 		t.cursorY -= n
-		if t.cursorY < 0 {
-			t.cursorY = 0
-		}
+		clampY()
 
 	case 'B':
 		n := arg(0, 1)
@@ -1544,9 +1783,7 @@ func (t *Terminal) executeCSI(cmd rune) {
 			n = t.rows
 		}
 		t.cursorY += n
-		if t.cursorY >= t.rows {
-			t.cursorY = t.rows - 1
-		}
+		clampY()
 
 	case 'C':
 		n := arg(0, 1)
@@ -1574,9 +1811,7 @@ func (t *Terminal) executeCSI(cmd rune) {
 			n = t.rows
 		}
 		t.cursorY += n
-		if t.cursorY >= t.rows {
-			t.cursorY = t.rows - 1
-		}
+		clampY()
 		t.cursorX = 0
 
 	case 'F':
@@ -1585,9 +1820,7 @@ func (t *Terminal) executeCSI(cmd rune) {
 			n = t.rows
 		}
 		t.cursorY -= n
-		if t.cursorY < 0 {
-			t.cursorY = 0
-		}
+		clampY()
 		t.cursorX = 0
 
 	case 'G':
@@ -1603,11 +1836,14 @@ func (t *Terminal) executeCSI(cmd rune) {
 	case 'H', 'f':
 		row := arg(0, 1) - 1
 		col := arg(1, 1) - 1
-		if row < 0 {
-			row = 0
+		if t.originMode {
+			row += t.scrollTop
 		}
-		if row >= t.rows {
-			row = t.rows - 1
+		if row < minY {
+			row = minY
+		}
+		if row > maxY {
+			row = maxY
 		}
 		if col < 0 {
 			col = 0
@@ -1680,11 +1916,14 @@ func (t *Terminal) executeCSI(cmd rune) {
 
 	case 'd':
 		row := arg(0, 1) - 1
-		if row < 0 {
-			row = 0
+		if t.originMode {
+			row += t.scrollTop
 		}
-		if row >= t.rows {
-			row = t.rows - 1
+		if row < minY {
+			row = minY
+		}
+		if row > maxY {
+			row = maxY
 		}
 		t.cursorY = row
 
@@ -1800,103 +2039,48 @@ func (t *Terminal) executeCSI(cmd rune) {
 			t.scrollBottom = t.rows - 1
 		}
 		t.cursorX = 0
-		t.cursorY = 0
+		t.cursorY = t.homeRow()
 
 	case 'm':
-		t.executeSGR(args)
+		t.executeSGR(params)
 
 	case 'n':
-		mode := arg(0, 0)
-		switch mode {
+		switch arg(0, 0) {
 		case 6:
-			cy := t.cursorY + 1
-			if cy < 1 {
-				cy = 1
-			} else if cy > t.rows {
-				cy = t.rows
-			}
-			cx := t.cursorX + 1
-			if cx < 1 {
-				cx = 1
-			} else if cx > t.cols {
-				cx = t.cols
-			}
-			resp := fmt.Sprintf("\x1b[%d;%dR", cy, cx)
-			select {
-			case t.ResponseChan <- []byte(resp):
-			default:
-			}
+			t.sendResponse([]byte(fmt.Sprintf("\x1b[%d;%dR",
+				t.reportRow(), t.cursorX+1)))
 		case 5:
-			select {
-			case t.ResponseChan <- []byte("\x1b[0n"):
-			default:
-			}
+			t.sendResponse([]byte("\x1b[0n"))
 		}
 
 	case 'c':
-		if t.csiLeader == '>' {
-			select {
-			case t.ResponseChan <- []byte("\x1b[>0;10;1c"):
-			default:
-			}
-		} else {
-			select {
-			case t.ResponseChan <- []byte("\x1b[?62;c"):
-			default:
-			}
+		if arg(0, 0) == 0 {
+			// Primary DA: VT220 class (62) with ANSI color (22),
+			// matching the implemented charset/mode/colour support.
+			t.sendResponse([]byte("\x1b[?62;22c"))
+		}
+
+	case 't':
+		switch arg(0, 0) {
+		case 22:
+			t.pushTitle(arg(1, 0))
+		case 23:
+			t.popTitle(arg(1, 0))
+		case 18:
+			// Report text area size in characters.
+			t.sendResponse([]byte(fmt.Sprintf("\x1b[8;%d;%dt", t.rows, t.cols)))
 		}
 
 	case 'h', 'l':
-		enable := (cmd == 'h')
-		if t.csiPrivate {
-			for _, mode := range args {
-				switch mode {
-				case 1:
-					t.appCursor = enable
-				case 7:
-					t.autoWrap = enable
-					t.wrapNext = false
-				case 25:
-					t.cursorVisible = enable
-				case 1047, 47:
-					t.isAlt = enable
-					t.scrollTop = 0
-					t.scrollBottom = t.rows - 1
-					t.scrollOff = 0
-				case 1048:
-					if enable {
-						t.saveCursor()
-					} else {
-						t.restoreCursor()
-					}
-				case 1049:
-					if enable {
-						t.saveCursor()
-						t.isAlt = true
-						for r := 0; r < t.rows; r++ {
-							t.altLines[r] = t.makeRow()
-						}
-						clear(t.altWrapped)
-						t.scrollTop = 0
-						t.scrollBottom = t.rows - 1
-						t.scrollOff = 0
-					} else {
-						t.isAlt = false
-						t.appCursor = false
-						t.mouseTracking = false
-						t.mouseSGR = false
-						t.restoreCursor()
-						t.scrollTop = 0
-						t.scrollBottom = t.rows - 1
-						t.scrollOff = 0
-					}
-				case 1000, 1002:
-					t.mouseTracking = enable
-				case 1006:
-					t.mouseSGR = enable
-				case 2004:
-					t.bracketedPaste = enable
-				}
+		// DEC private modes were dispatched by leader above; this is
+		// the ANSI mode set.
+		enable := cmd == 'h'
+		for _, mode := range args {
+			switch mode {
+			case 4:
+				t.insertMode = enable
+			case 20:
+				t.lineFeedMode = enable
 			}
 		}
 	}
@@ -1912,9 +2096,62 @@ func clampByte(v int) byte {
 	return byte(v)
 }
 
-func (t *Terminal) executeSGR(args []int) {
-	if len(args) == 0 {
-		args = []int{0}
+// sgrColorSpec reads an extended colour after SGR 38/48/58 at params[i],
+// accepting both the semicolon form (38;2;r;g;b, 38;5;n) and the colon
+// form (38:2::r:g:b, 38:2:r:g:b, 38:5:n). It returns the colour and how
+// many extra parameters the semicolon form consumed. A truncated spec
+// still consumes its 5/2 marker so it is not reinterpreted as blink/dim.
+func (t *Terminal) sgrColorSpec(params []csiParam, i int) (Color, ColorKind, int, int, bool) {
+	param := params[i]
+	if len(param.subs) > 0 {
+		subs := param.subs
+		switch subs[0].val {
+		case 5:
+			if len(subs) >= 2 {
+				idx := subs[1].val
+				return t.ansi256(idx), ColorKindANSI256, idx, 0, true
+			}
+		case 2:
+			var r, g, b int
+			switch {
+			case len(subs) >= 5: // 2 : colorspace : r : g : b
+				r, g, b = subs[2].val, subs[3].val, subs[4].val
+			case len(subs) == 4: // 2 : r : g : b
+				r, g, b = subs[1].val, subs[2].val, subs[3].val
+			default:
+				return 0, ColorKindDefault, 0, 0, false
+			}
+			return RGB(clampByte(r), clampByte(g), clampByte(b)), ColorKindRGB, 0, 0, true
+		}
+		return 0, ColorKindDefault, 0, 0, false
+	}
+	if i+1 >= len(params) {
+		return 0, ColorKindDefault, 0, 0, false
+	}
+	switch params[i+1].val {
+	case 5:
+		if i+2 < len(params) {
+			idx := params[i+2].val
+			return t.ansi256(idx), ColorKindANSI256, idx, 2, true
+		}
+		return 0, ColorKindDefault, 0, 1, false
+	case 2:
+		if i+4 < len(params) {
+			return RGB(clampByte(params[i+2].val), clampByte(params[i+3].val),
+				clampByte(params[i+4].val)), ColorKindRGB, 0, 4, true
+		}
+		consumed := len(params) - 1 - i
+		if consumed > 4 {
+			consumed = 4
+		}
+		return 0, ColorKindDefault, 0, consumed, false
+	}
+	return 0, ColorKindDefault, 0, 0, false
+}
+
+func (t *Terminal) executeSGR(params []csiParam) {
+	if len(params) == 0 {
+		params = []csiParam{{val: 0, has: true}}
 	}
 
 	setFG := func(c Color, kind ColorKind, idx int) {
@@ -1924,92 +2161,192 @@ func (t *Terminal) executeSGR(args []int) {
 		t.currBG, t.currBGKind, t.currBGIdx = c, kind, idx
 	}
 
-	for i := 0; i < len(args); i++ {
-		code := args[i]
+	for i := 0; i < len(params); i++ {
+		code := params[i].val
 		switch {
 		case code == 0:
 			setFG(ColorDefaultFG, ColorKindDefault, 0)
 			setBG(ColorDefaultBG, ColorKindDefault, 0)
 			t.currBold = false
-			t.currUnderline = false
+			t.currDim = false
+			t.currItalic = false
+			t.currBlink = false
+			t.currUnderlineStyle = UnderlineStyleNone
+			t.currULColor, t.currULKind, t.currULIdx = 0, ColorKindDefault, 0
 			t.currInverse = false
+			t.currStrikethrough = false
 
 		case code == 1:
 			t.currBold = true
+		case code == 2:
+			t.currDim = true
+		case code == 3:
+			t.currItalic = true
 		case code == 4:
-			t.currUnderline = true
+			if len(params[i].subs) > 0 {
+				if style := params[i].subs[0].val; style <= int(UnderlineStyleDashed) {
+					t.currUnderlineStyle = UnderlineStyle(style)
+				}
+			} else {
+				t.currUnderlineStyle = UnderlineStyleSingle
+			}
+		case code == 5 || code == 6:
+			t.currBlink = true
 		case code == 7:
 			t.currInverse = true
+		case code == 9:
+			t.currStrikethrough = true
+		case code == 21:
+			t.currUnderlineStyle = UnderlineStyleDouble
 		case code == 22:
 			t.currBold = false
+			t.currDim = false
+		case code == 23:
+			t.currItalic = false
 		case code == 24:
-			t.currUnderline = false
+			t.currUnderlineStyle = UnderlineStyleNone
+		case code == 25:
+			t.currBlink = false
 		case code == 27:
 			t.currInverse = false
+		case code == 29:
+			t.currStrikethrough = false
 
 		case code >= 30 && code <= 37:
 			setFG(t.themeANSI(code-30), ColorKindANSI16, code-30)
+		case code == 38:
+			c, kind, idx, consumed, ok := t.sgrColorSpec(params, i)
+			if ok {
+				setFG(c, kind, idx)
+			}
+			i += consumed
 		case code == 39:
 			setFG(ColorDefaultFG, ColorKindDefault, 0)
 
 		case code >= 40 && code <= 47:
 			setBG(t.themeANSI(code-40), ColorKindANSI16, code-40)
+		case code == 48:
+			c, kind, idx, consumed, ok := t.sgrColorSpec(params, i)
+			if ok {
+				setBG(c, kind, idx)
+			}
+			i += consumed
 		case code == 49:
 			setBG(ColorDefaultBG, ColorKindDefault, 0)
+
+		case code == 58:
+			c, kind, idx, consumed, ok := t.sgrColorSpec(params, i)
+			if ok {
+				t.currULColor, t.currULKind, t.currULIdx = c, kind, idx
+			}
+			i += consumed
+		case code == 59:
+			t.currULColor, t.currULKind, t.currULIdx = 0, ColorKindDefault, 0
 
 		case code >= 90 && code <= 97:
 			setFG(t.themeANSI(code-90+8), ColorKindANSI16, code-90+8)
 		case code >= 100 && code <= 107:
 			setBG(t.themeANSI(code-100+8), ColorKindANSI16, code-100+8)
-
-		case code == 38:
-			if i+2 < len(args) && args[i+1] == 5 {
-				setFG(t.ansi256(args[i+2]), ColorKindANSI256, args[i+2])
-				i += 2
-			} else if i+4 < len(args) && args[i+1] == 2 {
-				setFG(RGB(clampByte(args[i+2]), clampByte(args[i+3]), clampByte(args[i+4])), ColorKindRGB, 0)
-				i += 4
-			}
-
-		case code == 48:
-			if i+2 < len(args) && args[i+1] == 5 {
-				setBG(t.ansi256(args[i+2]), ColorKindANSI256, args[i+2])
-				i += 2
-			} else if i+4 < len(args) && args[i+1] == 2 {
-				setBG(RGB(clampByte(args[i+2]), clampByte(args[i+3]), clampByte(args[i+4])), ColorKindRGB, 0)
-				i += 4
-			}
 		}
+	}
+}
+
+func sanitizeTitle(val string) string {
+	var sb strings.Builder
+	for _, r := range val {
+		if r >= 32 && r != 127 && r != '\x1b' {
+			sb.WriteRune(r)
+		}
+	}
+	sanitized := sb.String()
+	if r := []rune(sanitized); len(r) > 256 {
+		sanitized = string(r[:256])
+	}
+	return sanitized
+}
+
+func (t *Terminal) setTitle(val string) {
+	t.title = sanitizeTitle(val)
+	select {
+	case t.TitleChan <- t.title:
+	default:
 	}
 }
 
 func (t *Terminal) executeOSC() {
 	content := string(t.oscBuffer)
 	parts := strings.SplitN(content, ";", 2)
-	if len(parts) == 2 {
-		cmd := parts[0]
-		if cmd == "133" {
-			t.outputMarker(parts[1])
+	if len(parts) != 2 {
+		return
+	}
+	cmd, val := parts[0], parts[1]
+	switch cmd {
+	case "133":
+		t.outputMarker(val)
+	case "0":
+		t.iconTitle = sanitizeTitle(val)
+		t.setTitle(val)
+	case "1":
+		t.iconTitle = sanitizeTitle(val)
+	case "2":
+		t.setTitle(val)
+	case "8":
+		t.executeOSC8(val)
+	case "52":
+		t.executeOSC52(val)
+	}
+}
+
+// executeOSC8 handles OSC 8 ; params ; URI. An empty URI ends the link.
+func (t *Terminal) executeOSC8(val string) {
+	params, uri, found := strings.Cut(val, ";")
+	if !found {
+		return
+	}
+	if uri == "" {
+		t.currLink = nil
+		return
+	}
+	for _, r := range uri {
+		if r < 0x20 || r == 0x7f {
 			return
 		}
-		val := parts[1]
-		if cmd == "0" || cmd == "2" {
-			var sb strings.Builder
-			for _, r := range val {
-				if r >= 32 && r != 127 && r != '\x1b' {
-					sb.WriteRune(r)
-				}
-			}
-			sanitized := sb.String()
+	}
+	link := &Hyperlink{URI: uri}
+	for _, kv := range strings.Split(params, ":") {
+		if id, ok := strings.CutPrefix(kv, "id="); ok {
+			link.ID = id
+		}
+	}
+	t.currLink = link
+}
 
-			if r := []rune(sanitized); len(r) > 256 {
-				sanitized = string(r[:256])
-			}
-			t.title = sanitized
-			select {
-			case t.TitleChan <- sanitized:
-			default:
+// executeOSC52 handles OSC 52 ; selection ; data. Set requests are
+// queued decoded for the app; a "?" query is queued as a query and
+// never answered by the terminal itself.
+func (t *Terminal) executeOSC52(val string) {
+	selection, data, found := strings.Cut(val, ";")
+	if !found {
+		return
+	}
+	if selection == "" {
+		selection = "c"
+	}
+	req := ClipboardRequest{Selection: selection}
+	if data == "?" {
+		req.Query = true
+	} else {
+		decoded, err := base64.StdEncoding.DecodeString(data)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(data)
+			if err != nil {
+				return
 			}
 		}
+		req.Data = string(decoded)
+	}
+	select {
+	case t.ClipboardChan <- req:
+	default:
 	}
 }

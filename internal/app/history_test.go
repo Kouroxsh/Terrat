@@ -1,7 +1,6 @@
 package app
 
 import (
-	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -79,8 +78,9 @@ func TestHostStyles(t *testing.T) {
 	}
 }
 
-func TestLayoutRoundTrip(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+func TestSessionLayoutRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	statePath := dir + "/session.json"
 	a := newHeadlessApp(t, 1050, 680)
 	a.splitOrFail(t, SplitVertical)
 	a.splitOrFail(t, SplitHorizontal)
@@ -89,38 +89,45 @@ func TestLayoutRoundTrip(t *testing.T) {
 	}
 	a.switchTab(0)
 	a.config.RestoreLayout = true
-	a.saveLayout()
-	path := a.workspacePath()
-	data, err := os.ReadFile(path)
+	a.sessionState().pathOverride = statePath
+	a.sessionState().legacyOverride = dir + "/layout.json"
+	if _, err := a.sessionBegin(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.sessionSaveNow(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(statePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(data), "sleep") {
+	if strings.Contains(string(data), `"command"`) {
 		t.Fatal("saved command")
 	}
-	stat, _ := os.Stat(path)
+	if strings.Contains(string(data), "scrollback") {
+		t.Fatal("scrollback saved without restore_scrollback")
+	}
+	stat, _ := os.Stat(statePath)
 	if stat.Mode().Perm() != 0600 {
 		t.Fatal("insecure file")
 	}
-	var w workspace
-	if json.Unmarshal(data, &w) != nil || !w.valid() || len(w.Tabs) != 2 || !w.Tabs[0].B.B.Focus {
-		t.Fatal(string(data))
+	if err := a.sessionShutdown(); err != nil {
+		t.Fatal(err)
 	}
 	b := newHeadlessApp(t, 1050, 680)
 	old := b.tabs[0]
 	b.tabs = nil
 	defer func() { b.config.RestoreLayout = false; b.tabs = append(b.tabs, old) }()
 	b.config.RestoreLayout = true
-	if !b.restoreLayout() || len(b.tabs) != 2 || b.activePane() != b.tabs[0].root.second.second.pane || len(b.rects) != 3 {
-		t.Fatal("restore focus or splits")
+	b.sessionState().pathOverride = statePath
+	b.sessionState().legacyOverride = dir + "/layout.json"
+	restored, _, _, err := b.sessionStartup()
+	if err != nil || !restored || len(b.tabs) != 2 || b.activePane() != b.tabs[0].root.second.second.pane || len(b.rects) != 3 {
+		t.Fatalf("restore focus or splits: restored=%v err=%v tabs=%d", restored, err, len(b.tabs))
 	}
 	b.customCmd = []string{"sleep", "60"}
-	if b.workspacePath() != "" {
-		t.Fatal("custom command must bypass layout")
-	}
-	w.Tabs[0].B = nil
-	if w.valid() {
-		t.Fatal("partial split accepted")
+	if b.sessionEnabled() {
+		t.Fatal("custom command must bypass session restore")
 	}
 }
 

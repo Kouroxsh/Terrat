@@ -337,8 +337,8 @@ func TestTranslateAlt(t *testing.T) {
 
 	kh = testKeyHandler([]xproto.Keysym{0xff52})
 	b, _ = kh.Translate(xproto.KeyPressEvent{Detail: 10, State: ModAlt})
-	if string(b) != "\x1b\x1b[A" {
-		t.Fatalf("Alt+Up: expected ESC ESC[A, got %q", string(b))
+	if string(b) != "\x1b[1;3A" {
+		t.Fatalf("Alt+Up: expected CSI 1;3A, got %q", string(b))
 	}
 
 	kh = testKeyHandler([]xproto.Keysym{'a'})
@@ -463,8 +463,10 @@ func TestTranslatePaneShortcuts(t *testing.T) {
 	for _, c := range cases {
 		kh := testKeyHandler([]xproto.Keysym{c.sym})
 		b, act := kh.Translate(xproto.KeyPressEvent{Detail: 10, State: ModCtrl | ModShift})
-		if act != c.want || b != nil {
-			t.Fatalf("Ctrl+Shift+0x%x: got act=%v b=%q, want %v", c.sym, act, b, c.want)
+		// Bytes carries the legacy encoding alongside the action
+		// hint, so an unbound chord can reach the program.
+		if act != c.want || len(b) == 0 {
+			t.Fatalf("Ctrl+Shift+0x%x: got act=%v b=%q, want %v with legacy bytes", c.sym, act, b, c.want)
 		}
 	}
 

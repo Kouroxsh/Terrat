@@ -4,6 +4,7 @@ package platform
 
 import (
 	"fmt"
+	"sort"
 	"sync"
 	"unicode"
 	"unicode/utf8"
@@ -17,15 +18,29 @@ type KeyHandler struct {
 	maxKeycode        xproto.Keycode
 	keysymsPerKeycode byte
 	keysyms           []xproto.Keysym
-	numLockMask       uint16
-	modeSwitchMask    uint16
 
-	level3Mask   uint16
+	// Raw modifier masks resolved from the X modifier map, used to
+	// normalize event state into the semantic Mod* bits. Zero means
+	// the keymap maps no key to that modifier.
+	numLockMask    uint16
+	modeSwitchMask uint16
+	level3Mask     uint16
+	level5Mask     uint16
+	superMask      uint16
+	hyperMask      uint16
+	metaMask       uint16
+
 	pendingDead  xproto.Keysym
 	xkbSupported bool
 	xkbOpcode    byte
 	xkbBaseEvent byte
 	activeGroup  byte
+
+	// detectableRepeat is set when the server accepted the XKB
+	// DetectableAutorepeat per-client flag: holding a key then
+	// yields press, press, press, release instead of interleaved
+	// release/press pairs.
+	detectableRepeat bool
 }
 
 type XKBStateNotifyEvent struct {
@@ -53,41 +68,98 @@ func NewKeyHandler(X *xgb.Conn) (*KeyHandler, error) {
 		keysyms:           mapping.Keysyms,
 		numLockMask:       0x10,
 	}
-	kh.detectNumLockMask(X)
+	kh.detectModifierMasks(X)
 	kh.initXKB(X)
 	return kh, nil
 }
 
-func (kh *KeyHandler) detectNumLockMask(X *xgb.Conn) {
+// detectModifierMasks resolves which raw Mod bit each virtual
+// modifier lives on by scanning the keysyms of every key in the X
+// modifier map.
+func (kh *KeyHandler) detectModifierMasks(X *xgb.Conn) {
+	kh.numLockMask = 0x10 // conventional Mod2 until the map says else
+	kh.modeSwitchMask, kh.level3Mask, kh.level5Mask = 0, 0, 0
+	kh.superMask, kh.hyperMask, kh.metaMask = 0, 0, 0
 	modMap, err := xproto.GetModifierMapping(X).Reply()
 	if err != nil || modMap == nil {
-		kh.numLockMask = 0x10
 		return
 	}
 	kpm := int(modMap.KeycodesPerModifier)
 	for mod := 0; mod < 8; mod++ {
 		mask := uint16(1 << mod)
 		for k := 0; k < kpm; k++ {
+			if mod*kpm+k >= len(modMap.Keycodes) {
+				continue
+			}
 			kc := modMap.Keycodes[mod*kpm+k]
 			if kc == 0 || kc < kh.minKeycode || kc > kh.maxKeycode {
 				continue
 			}
 			idx := int(kc-kh.minKeycode) * int(kh.keysymsPerKeycode)
 			for c := 0; c < int(kh.keysymsPerKeycode); c++ {
-				if idx+c < len(kh.keysyms) {
-					switch kh.keysyms[idx+c] {
-					case 0xff7f:
-						kh.numLockMask = mask
-					case 0xff7e, 0xfe08, 0xfe09:
-						kh.modeSwitchMask = mask
-					case 0xfe03:
-
-						kh.level3Mask = mask
-					}
+				if idx+c >= len(kh.keysyms) {
+					continue
+				}
+				switch kh.keysyms[idx+c] {
+				case 0xff7f: // Num_Lock
+					kh.numLockMask = mask
+				case 0xff7e, 0xfe08, 0xfe09: // Mode_switch, ISO_Next_Group[_Lock]
+					kh.modeSwitchMask = mask
+				case 0xfe03: // ISO_Level3_Shift
+					kh.level3Mask = mask
+				case 0xfe11: // ISO_Level5_Shift
+					kh.level5Mask = mask
+				case 0xffeb, 0xffec: // Super_L, Super_R
+					kh.superMask = mask
+				case 0xffed, 0xffee: // Hyper_L, Hyper_R
+					kh.hyperMask = mask
+				case 0xffe7, 0xffe8: // Meta_L, Meta_R
+					kh.metaMask = mask
 				}
 			}
 		}
 	}
+}
+
+// NormalizeState converts a raw X11 state mask into the semantic
+// Mod* bits of keys_common.go. Shift/Lock/Ctrl/Alt and the button
+// bits keep their positions; Super/Hyper/Meta/NumLock/LevelThree/
+// LevelFive are placed on their semantic bits, deduped when several
+// share one raw bit (Super wins over Hyper, Alt over Meta). Raw
+// Mod bits claimed by nothing and the XKB group bits are dropped.
+func (kh *KeyHandler) NormalizeState(raw uint16) uint16 {
+	return normalizeModState(raw, []modMapping{
+		{kh.superMask, ModSuper},
+		{kh.hyperMask, ModHyper},
+		{kh.metaMask, ModMeta},
+		{kh.numLockMask, ModNumLock},
+		{kh.level3Mask, ModLevelThree},
+		{kh.modeSwitchMask, ModLevelThree},
+		{kh.level5Mask, ModLevelFive},
+	})
+}
+
+// modMapping pairs a raw modifier mask with the semantic bit it
+// reports as, in dedupe priority order.
+type modMapping struct {
+	raw      uint16
+	semantic uint16
+}
+
+func normalizeModState(raw uint16, mappings []modMapping) uint16 {
+	// Fixed bits: Shift, Lock, Ctrl, Alt, buttons 1-5.
+	out := raw & (ModShift | ModLock | ModCtrl | ModAlt | 0x1f00)
+	claimed := uint16(ModShift | ModLock | ModCtrl | ModAlt)
+	for _, m := range mappings {
+		if m.raw == 0 || m.raw&claimed != 0 {
+			continue
+		}
+		claimed |= m.raw
+		if raw&m.raw != 0 {
+			out |= m.semantic
+		}
+	}
+	return out
 }
 
 func (kh *KeyHandler) initXKB(X *xgb.Conn) {
@@ -112,6 +184,7 @@ func (kh *KeyHandler) initXKB(X *xgb.Conn) {
 		return
 	}
 	kh.xkbSupported = true
+	kh.enableDetectableRepeat(X)
 
 	reqSelect := make([]byte, 16)
 	reqSelect[0] = ext.MajorOpcode
@@ -129,6 +202,40 @@ func (kh *KeyHandler) initXKB(X *xgb.Conn) {
 	registerXKBEventFunc(ext.FirstEvent)
 
 	kh.RefreshXKBState(X)
+}
+
+// enableDetectableRepeat asks the server, via XkbPerClientFlags, to
+// send autorepeat as repeated presses with a single release when the
+// key is physically let go. Support is optional; when the reply does
+// not confirm it, the window falls back to pairing a release with an
+// immediately following press of the same key at the same timestamp.
+func (kh *KeyHandler) enableDetectableRepeat(X *xgb.Conn) {
+	const (
+		xkbPerClientFlags       = 21
+		pcfDetectableAutorepeat = 1 << 0
+		xkbUseCoreKbd           = 0x0100
+	)
+	req := make([]byte, 28)
+	req[0] = kh.xkbOpcode
+	req[1] = xkbPerClientFlags
+	xgb.Put16(req[2:], 7) // length in 4-byte units
+	xgb.Put16(req[4:], xkbUseCoreKbd)
+	// req[6:8] pad, then change, value, ctrlsToChange, autoCtrls,
+	// autoCtrlsValues as CARD32s.
+	xgb.Put32(req[8:], pcfDetectableAutorepeat)  // change
+	xgb.Put32(req[12:], pcfDetectableAutorepeat) // value
+
+	cookie := X.NewCookie(true, true)
+	X.NewRequest(req, cookie)
+	reply, err := cookie.Reply()
+	if err != nil || len(reply) < 16 {
+		return
+	}
+	// Reply: type, deviceID, sequence, length, supported, value, ...
+	supported := xgb.Get32(reply[8:])
+	value := xgb.Get32(reply[12:])
+	kh.detectableRepeat = supported&pcfDetectableAutorepeat != 0 &&
+		value&pcfDetectableAutorepeat != 0
 }
 
 var xkbEventFuncsMu sync.Mutex
@@ -171,10 +278,65 @@ func (kh *KeyHandler) SetGroup(group byte) {
 }
 
 func (kh *KeyHandler) keysymAt(idx, c int) xproto.Keysym {
-	if idx+c < 0 || idx+c >= len(kh.keysyms) {
+	if c < 0 || c >= int(kh.keysymsPerKeycode) || idx+c < 0 || idx+c >= len(kh.keysyms) {
 		return 0
 	}
 	return kh.keysyms[idx+c]
+}
+
+// groupForState resolves the active layout group for a raw event
+// state: the XKB group bits, then Mode_switch, then the group last
+// reported by XKB state notifications.
+func (kh *KeyHandler) groupForState(state uint16) int {
+	group := int((state >> 13) & 3)
+	if group == 0 && kh.modeSwitchMask != 0 && (state&kh.modeSwitchMask) != 0 {
+		group = 1
+	}
+	if group == 0 && kh.activeGroup != 0 {
+		group = int(kh.activeGroup)
+	}
+	return group
+}
+
+// coreIndex maps a group/level pair to a column of the core keyboard
+// mapping: group 1 levels 1-2, group 2 levels 1-2, then levels 3-4
+// of each group.
+func coreIndex(group, level int) int {
+	if level < 2 {
+		return group*2 + level
+	}
+	return 4 + group*2 + (level - 2)
+}
+
+// alternates returns the unshifted and shifted runes of a key in the
+// active group and the unshifted rune in group 1 (the base layout),
+// from the keymap columns. Zero where a column has no text symbol.
+func (kh *KeyHandler) alternates(keycode xproto.Keycode, rawState uint16) (unshifted, shifted, base rune) {
+	if keycode < kh.minKeycode || keycode > kh.maxKeycode {
+		return 0, 0, 0
+	}
+	idx := int(keycode-kh.minKeycode) * int(kh.keysymsPerKeycode)
+	if idx >= len(kh.keysyms) {
+		return 0, 0, 0
+	}
+	group := kh.groupForState(rawState)
+	runeAt := func(group, level int) rune {
+		ks := kh.keysymAt(idx, coreIndex(group, level))
+		if ks == 0 || isDeadKeysym(ks) {
+			return 0
+		}
+		r, _ := KeysymToRune(ks)
+		return r
+	}
+	unshifted = runeAt(group, 0)
+	shifted = runeAt(group, 1)
+	base = runeAt(0, 0)
+	if unshifted == 0 && group != 0 {
+		// The key has no symbol in this group and KeySym falls
+		// back to group 1; the alternates follow it.
+		unshifted, shifted = base, runeAt(0, 1)
+	}
+	return unshifted, shifted, base
 }
 
 func (kh *KeyHandler) KeySym(ev xproto.KeyPressEvent) xproto.Keysym {
@@ -187,20 +349,7 @@ func (kh *KeyHandler) KeySym(ev xproto.KeyPressEvent) xproto.Keysym {
 		return 0
 	}
 
-	group := int((ev.State >> 13) & 3)
-	if group == 0 && kh.modeSwitchMask != 0 && (ev.State&kh.modeSwitchMask) != 0 {
-		group = 1
-	}
-	if group == 0 && kh.activeGroup != 0 {
-		group = int(kh.activeGroup)
-	}
-
-	coreIndex := func(group, level int) int {
-		if level < 2 {
-			return group*2 + level
-		}
-		return 4 + group*2 + (level - 2)
-	}
+	group := kh.groupForState(ev.State)
 
 	isShift := (ev.State & ModShift) != 0
 	isLock := (ev.State & ModLock) != 0
@@ -298,7 +447,7 @@ func (kh *KeyHandler) RefreshMapping(X *xgb.Conn) error {
 	kh.maxKeycode = maxKey
 	kh.keysymsPerKeycode = mapping.KeysymsPerKeycode
 	kh.keysyms = mapping.Keysyms
-	kh.detectNumLockMask(X)
+	kh.detectModifierMasks(X)
 	kh.RefreshXKBState(X)
 	return nil
 }
@@ -527,29 +676,38 @@ func composeDead(dead xproto.Keysym, base rune) (rune, bool) {
 }
 
 func (kh *KeyHandler) Translate(ev xproto.KeyPressEvent, flags ...bool) ([]byte, ActionType) {
-	keysym := kh.KeySym(ev)
+	return kh.translateKeysym(kh.KeySym(ev), kh.NormalizeState(ev.State), flags...)
+}
+
+// translateKeysym turns a resolved keysym plus semantic modifier state
+// (the Mod* bits) into the legacy PTY bytes and the default action for
+// the chord. Both are always reported: Bytes is the legacy encoding
+// even when Action is set, so the app can send an unbound default chord
+// to the program instead of swallowing it, and Action is only a hint
+// the app checks against the user's bindings. The Wayland backend
+// resolves the keysym from the compositor keymap and shares this
+// logic, including dead-key composition state held on the KeyHandler.
+func (kh *KeyHandler) translateKeysym(keysym xproto.Keysym, state uint16, flags ...bool) ([]byte, ActionType) {
 	if keysym == 0 {
 		return nil, ActionNone
 	}
-
 	isAppCursor := len(flags) > 0 && flags[0]
 	isAltScreen := len(flags) > 1 && flags[1]
-	state := ev.State
-	isShift := (state & ModShift) != 0
 	isCtrl := (state & ModCtrl) != 0
 	isAlt := (state & ModAlt) != 0
 
-	if keysym == 0xfe20 {
-		if isCtrl && isShift {
-			return nil, ActionPrevTab
-		}
-		if isAlt {
-			return []byte("\x1b\x1b[Z"), ActionNone
-		}
-		return []byte("\x1b[Z"), ActionNone
+	// Super/Hyper/Meta combinations have no legacy encoding and no
+	// default action; the kitty encoder reports them as CSI u.
+	if state&(ModSuper|ModHyper|ModMeta) != 0 {
+		kh.pendingDead = 0
+		return nil, ActionNone
 	}
 
 	if isDeadKeysym(keysym) {
+		if isCtrl || isAlt {
+			kh.pendingDead = 0
+			return nil, ActionNone
+		}
 		if kh.pendingDead != 0 {
 			prev := kh.pendingDead
 			kh.pendingDead = keysym
@@ -566,130 +724,137 @@ func (kh *KeyHandler) Translate(ev xproto.KeyPressEvent, flags ...bool) ([]byte,
 			if composed, ok := composeDead(dead, r); ok {
 				return encodeRune(composed), ActionNone
 			}
-
 			return append(encodeRune(deadSpacing(dead)), encodeRune(r)...), ActionNone
 		}
-
 		kh.pendingDead = 0
 	}
 
-	if keysym >= 0xfd00 && keysym <= 0xfeff {
+	if keysym >= 0xfd00 && keysym <= 0xfeff && keysym != 0xfe20 {
 		return nil, ActionNone
 	}
 
-	if isAlt && !isCtrl && keysym >= '1' && keysym <= '9' {
-		return nil, ActionSwitchTab1 + ActionType(keysym-'1')
+	action := decodeDefaultAction(keysym, state, isAltScreen)
+	return encodeLegacyKeysym(keysym, state, isAppCursor), action
+}
+
+// decodeDefaultAction names the default action for a chord, matching
+// the default keybindings exactly: the modifier set must match, so
+// ctrl+alt+shift+t is not new_tab and super+ctrl+shift+t is nothing.
+// Scroll actions are suppressed on the alternate screen, where the
+// chord belongs to the program. The app still decides from the
+// user's bindings; this is a hint, not a decision.
+func decodeDefaultAction(keysym xproto.Keysym, state uint16, isAltScreen bool) ActionType {
+	isShift := (state & ModShift) != 0
+	isCtrl := (state & ModCtrl) != 0
+	isAlt := (state & ModAlt) != 0
+	if state&(ModSuper|ModHyper|ModMeta) != 0 {
+		return ActionNone
 	}
 
-	if isCtrl && !isShift {
-		if keysym == '=' || keysym == '+' {
-			return nil, ActionZoomIn
-		}
-		if keysym == '-' || keysym == '_' {
-			return nil, ActionZoomOut
-		}
-		if keysym == '0' {
-			return nil, ActionZoomReset
-		}
-	}
-	if isCtrl && isShift {
-		if keysym == '+' || keysym == '=' {
-			return nil, ActionZoomIn
-		}
-		if keysym == '_' || keysym == '-' {
-			return nil, ActionZoomOut
-		}
+	if isAlt && !isCtrl && !isShift && keysym >= '1' && keysym <= '9' {
+		return ActionSwitchTab1 + ActionType(keysym-'1')
 	}
 
-	if isCtrl {
-		if keysym == ',' || keysym == '<' {
-			return nil, ActionPreferences
-		}
-		if isShift && (keysym == 'P' || keysym == 'p') {
-			return nil, ActionPreferences
-		}
-	}
-
-	if isCtrl && isShift {
-		if keysym == 'T' || keysym == 't' {
-			return nil, ActionNewTab
-		}
-		if keysym == 'W' || keysym == 'w' {
-			return nil, ActionCloseTab
-		}
-		if keysym == 'F' || keysym == 'f' {
-			return nil, ActionSearch
-		}
-		if keysym == 'D' || keysym == 'd' {
-			return nil, ActionToggleDiagnostics
-		}
-		if keysym == 'E' || keysym == 'e' {
-			return nil, ActionSplitVertical
-		}
-		if keysym == 'O' || keysym == 'o' {
-			return nil, ActionSplitHorizontal
-		}
+	if isCtrl && !isAlt {
 		switch keysym {
-		case 0xff51, 0xff96:
-			return nil, ActionFocusLeft
-		case 0xff52, 0xff97:
-			return nil, ActionFocusUp
-		case 0xff53, 0xff98:
-			return nil, ActionFocusRight
-		case 0xff54, 0xff99:
-			return nil, ActionFocusDown
+		case '=', '+':
+			return ActionZoomIn
+		case '-', '_':
+			return ActionZoomOut
+		case '0':
+			if !isShift {
+				return ActionZoomReset
+			}
+		case ',':
+			if !isShift {
+				return ActionPreferences
+			}
+		case 'P', 'p':
+			if isShift {
+				return ActionPreferences
+			}
+		case 0xff09: // Tab
+			if isShift {
+				return ActionPrevTab
+			}
+			return ActionNextTab
+		case 0xfe20: // ISO_Left_Tab implies shift
+			return ActionPrevTab
+		case 0xff55, 0xff9a: // Page_Up, KP_Page_Up
+			return ActionPrevTab
+		case 0xff56, 0xff9b: // Page_Down, KP_Page_Down
+			return ActionNextTab
 		}
-		if keysym == 0xff09 || keysym == 0xfe20 {
-			return nil, ActionPrevTab
+		if isShift {
+			switch keysym {
+			case 'T', 't':
+				return ActionNewTab
+			case 'W', 'w':
+				return ActionCloseTab
+			case 'F', 'f':
+				return ActionSearch
+			case 'D', 'd':
+				return ActionToggleDiagnostics
+			case 'E', 'e':
+				return ActionSplitVertical
+			case 'O', 'o':
+				return ActionSplitHorizontal
+			case 'C', 'c':
+				return ActionCopy
+			case 'V', 'v':
+				return ActionPaste
+			case 'A', 'a':
+				return ActionSelectAll
+			case 0xff51, 0xff96:
+				return ActionFocusLeft
+			case 0xff52, 0xff97:
+				return ActionFocusUp
+			case 0xff53, 0xff98:
+				return ActionFocusRight
+			case 0xff54, 0xff99:
+				return ActionFocusDown
+			}
 		}
-		if keysym == 0xff55 {
-			return nil, ActionPrevTab
-		}
-		if keysym == 0xff56 {
-			return nil, ActionNextTab
-		}
+		return ActionNone
 	}
 
-	if isCtrl && !isShift {
-		if keysym == 0xff09 {
-			return nil, ActionNextTab
+	if isShift && !isCtrl && !isAlt {
+		if keysym == 0xff63 { // Insert
+			return ActionPaste
 		}
-		if keysym == 0xff55 {
-			return nil, ActionPrevTab
+		if !isAltScreen {
+			switch keysym {
+			case 0xff55, 0xff9a:
+				return ActionScrollUp
+			case 0xff56, 0xff9b:
+				return ActionScrollDown
+			case 0xff50, 0xff95:
+				return ActionScrollTop
+			case 0xff57, 0xff9c:
+				return ActionScrollBottom
+			}
 		}
-		if keysym == 0xff56 {
-			return nil, ActionNextTab
-		}
+	}
+	return ActionNone
+}
+
+// encodeLegacyKeysym is the pre-kitty PTY encoding of a key: control
+// bytes, ESC-prefixed Alt, cursor-key mode, and xterm modified-key
+// sequences (CSI 1;5C for ctrl+Right, CSI 3;2~ for shift+Delete).
+// Super/Hyper/Meta combinations return nil; they have no legacy form.
+func encodeLegacyKeysym(keysym xproto.Keysym, state uint16, isAppCursor bool) []byte {
+	isShift := (state & ModShift) != 0
+	isCtrl := (state & ModCtrl) != 0
+	isAlt := (state & ModAlt) != 0
+	if state&(ModSuper|ModHyper|ModMeta) != 0 {
+		return nil
 	}
 
-	if !isAltScreen {
-		if (keysym == 0xff55 || keysym == 0xff9a) && isShift {
-			return nil, ActionScrollUp
+	if keysym == 0xfe20 { // ISO_Left_Tab
+		if isAlt {
+			return []byte("\x1b\x1b[Z")
 		}
-		if (keysym == 0xff56 || keysym == 0xff9b) && isShift {
-			return nil, ActionScrollDown
-		}
-		if (keysym == 0xff50 || keysym == 0xff95) && isShift {
-			return nil, ActionScrollTop
-		}
-		if (keysym == 0xff57 || keysym == 0xff9c) && isShift {
-			return nil, ActionScrollBottom
-		}
-	}
-
-	if isCtrl && isShift {
-		if keysym == 'C' || keysym == 'c' {
-			return nil, ActionCopy
-		}
-		if keysym == 'V' || keysym == 'v' {
-			return nil, ActionPaste
-		}
-		if keysym == 'A' || keysym == 'a' {
-			return nil, ActionSelectAll
-		}
-	}
-	if isShift && keysym == 0xff63 {
-		return nil, ActionPaste
+		return []byte("\x1b[Z")
 	}
 
 	if isCtrl {
@@ -712,7 +877,6 @@ func (kh *KeyHandler) Translate(ev xproto.KeyPressEvent, flags ...bool) ([]byte,
 				ctrl = []byte{0x1e}
 			case '_':
 				ctrl = []byte{0x1f}
-
 			case ' ':
 				ctrl = []byte{0x00}
 			case '/':
@@ -721,21 +885,23 @@ func (kh *KeyHandler) Translate(ev xproto.KeyPressEvent, flags ...bool) ([]byte,
 		}
 		if ctrl != nil {
 			if isAlt {
-				return append([]byte{0x1b}, ctrl...), ActionNone
+				return append([]byte{0x1b}, ctrl...)
 			}
-			return ctrl, ActionNone
+			return ctrl
 		}
 	}
 
 	if seq := funcKeySeq(keysym, isShift, isAlt, isCtrl); seq != nil {
-		return seq, ActionNone
+		return seq
+	}
+	if seq, ok := navKeySeq(keysym, isShift, isAlt, isCtrl, isAppCursor); ok {
+		return seq
 	}
 
 	var seq []byte
 	switch keysym {
 	case 0xffb0, 0xffb1, 0xffb2, 0xffb3, 0xffb4, 0xffb5, 0xffb6, 0xffb7, 0xffb8, 0xffb9:
 		seq = []byte{byte('0' + (keysym - 0xffb0))}
-
 	case 0xffaa:
 		seq = []byte("*")
 	case 0xffab:
@@ -754,65 +920,6 @@ func (kh *KeyHandler) Translate(ev xproto.KeyPressEvent, flags ...bool) ([]byte,
 		seq = []byte(" ")
 	case 0xff89:
 		seq = []byte("\t")
-
-	case 0xff95:
-		if isShift {
-			seq = []byte("\x1b[1;2H")
-		} else if isAppCursor {
-			seq = []byte("\x1bOH")
-		} else {
-			seq = []byte("\x1b[H")
-		}
-	case 0xff96:
-		if isAppCursor {
-			seq = []byte("\x1bOD")
-		} else {
-			seq = []byte("\x1b[D")
-		}
-	case 0xff97:
-		if isAppCursor {
-			seq = []byte("\x1bOA")
-		} else {
-			seq = []byte("\x1b[A")
-		}
-	case 0xff98:
-		if isAppCursor {
-			seq = []byte("\x1bOC")
-		} else {
-			seq = []byte("\x1b[C")
-		}
-	case 0xff99:
-		if isAppCursor {
-			seq = []byte("\x1bOB")
-		} else {
-			seq = []byte("\x1b[B")
-		}
-	case 0xff9a:
-		if isShift {
-			seq = []byte("\x1b[5;2~")
-		} else {
-			seq = []byte("\x1b[5~")
-		}
-	case 0xff9b:
-		if isShift {
-			seq = []byte("\x1b[6;2~")
-		} else {
-			seq = []byte("\x1b[6~")
-		}
-	case 0xff9c:
-		if isShift {
-			seq = []byte("\x1b[1;2F")
-		} else if isAppCursor {
-			seq = []byte("\x1bOF")
-		} else {
-			seq = []byte("\x1b[F")
-		}
-	case 0xff9d:
-		seq = []byte("\x1b[E")
-	case 0xff9e:
-		seq = []byte("\x1b[2~")
-	case 0xff9f:
-		seq = []byte("\x1b[3~")
 	case 0xff0d, 0xff8d:
 		seq = []byte("\r")
 	case 0xff08:
@@ -825,81 +932,172 @@ func (kh *KeyHandler) Translate(ev xproto.KeyPressEvent, flags ...bool) ([]byte,
 		}
 	case 0xff1b:
 		seq = []byte("\x1b")
-	case 0xffff:
-		seq = []byte("\x1b[3~")
-	case 0xff63:
-		seq = []byte("\x1b[2~")
-	case 0xff50:
-		if isShift {
-			seq = []byte("\x1b[1;2H")
-		} else if isAppCursor {
-			seq = []byte("\x1bOH")
-		} else {
-			seq = []byte("\x1b[H")
-		}
-	case 0xff57:
-		if isShift {
-			seq = []byte("\x1b[1;2F")
-		} else if isAppCursor {
-			seq = []byte("\x1bOF")
-		} else {
-			seq = []byte("\x1b[F")
-		}
-	case 0xff55:
-		if isShift {
-			seq = []byte("\x1b[5;2~")
-		} else {
-			seq = []byte("\x1b[5~")
-		}
-	case 0xff56:
-		if isShift {
-			seq = []byte("\x1b[6;2~")
-		} else {
-			seq = []byte("\x1b[6~")
-		}
-	case 0xff52:
-		if isAppCursor {
-			seq = []byte("\x1bOA")
-		} else {
-			seq = []byte("\x1b[A")
-		}
-	case 0xff54:
-		if isAppCursor {
-			seq = []byte("\x1bOB")
-		} else {
-			seq = []byte("\x1b[B")
-		}
-	case 0xff53:
-		if isAppCursor {
-			seq = []byte("\x1bOC")
-		} else {
-			seq = []byte("\x1b[C")
-		}
-	case 0xff51:
-		if isAppCursor {
-			seq = []byte("\x1bOD")
-		} else {
-			seq = []byte("\x1b[D")
-		}
 	}
-
 	if seq != nil {
 		if isAlt {
-			return append([]byte{0x1b}, seq...), ActionNone
+			return append([]byte{0x1b}, seq...)
 		}
-		return seq, ActionNone
+		return seq
 	}
 
 	if r, ok := KeysymToRune(keysym); ok {
-		buf := make([]byte, 4)
-		n := utf8.EncodeRune(buf, r)
+		buf := encodeRune(r)
 		if isAlt {
-			return append([]byte{0x1b}, buf[:n]...), ActionNone
+			return append([]byte{0x1b}, buf...)
 		}
-		return buf[:n], ActionNone
+		return buf
 	}
+	return nil
+}
 
-	return nil, ActionNone
+// navKeySeq encodes arrows, Home/End/Begin, Insert/Delete and
+// PageUp/PageDown (keypad navigation keys included), with the xterm
+// modifier parameter when Shift/Alt/Ctrl is held. Unmodified keys
+// keep cursor-key mode. ok is false for other keysyms.
+func navKeySeq(keysym xproto.Keysym, isShift, isAlt, isCtrl, isAppCursor bool) ([]byte, bool) {
+	mod := 1
+	if isShift {
+		mod += 1
+	}
+	if isAlt {
+		mod += 2
+	}
+	if isCtrl {
+		mod += 4
+	}
+	letter := func(final byte) []byte {
+		if mod > 1 {
+			return []byte(fmt.Sprintf("\x1b[1;%d%c", mod, final))
+		}
+		if isAppCursor {
+			return []byte{0x1b, 'O', final}
+		}
+		return []byte{0x1b, '[', final}
+	}
+	tilde := func(n int) []byte {
+		if mod > 1 {
+			return []byte(fmt.Sprintf("\x1b[%d;%d~", n, mod))
+		}
+		return []byte(fmt.Sprintf("\x1b[%d~", n))
+	}
+	switch keysym {
+	case 0xff52, 0xff97: // Up, KP_Up
+		return letter('A'), true
+	case 0xff54, 0xff99: // Down, KP_Down
+		return letter('B'), true
+	case 0xff53, 0xff98: // Right, KP_Right
+		return letter('C'), true
+	case 0xff51, 0xff96: // Left, KP_Left
+		return letter('D'), true
+	case 0xff58, 0xff9d: // Begin, KP_Begin: no SS3 form in use
+		if mod > 1 {
+			return []byte(fmt.Sprintf("\x1b[1;%dE", mod)), true
+		}
+		return []byte("\x1b[E"), true
+	case 0xff50, 0xff95: // Home, KP_Home
+		return letter('H'), true
+	case 0xff57, 0xff9c: // End, KP_End
+		return letter('F'), true
+	case 0xff63, 0xff9e: // Insert, KP_Insert
+		return tilde(2), true
+	case 0xffff, 0xff9f: // Delete, KP_Delete
+		return tilde(3), true
+	case 0xff55, 0xff9a: // Page_Up, KP_Page_Up
+		return tilde(5), true
+	case 0xff56, 0xff9b: // Page_Down, KP_Page_Down
+		return tilde(6), true
+	}
+	return nil, false
+}
+
+// modifierBitForKeysym returns the semantic State bit a modifier key
+// controls, or 0 for other keys.
+func modifierBitForKeysym(keysym uint32) uint16 {
+	switch keysym {
+	case 0xffe1, 0xffe2: // Shift_L, Shift_R
+		return ModShift
+	case 0xffe5: // Caps_Lock
+		return ModLock
+	case 0xffe3, 0xffe4: // Control_L, Control_R
+		return ModCtrl
+	case 0xffe9, 0xffea: // Alt_L, Alt_R
+		return ModAlt
+	case 0xff7f: // Num_Lock
+		return ModNumLock
+	case 0xffeb, 0xffec: // Super_L, Super_R
+		return ModSuper
+	case 0xffed, 0xffee: // Hyper_L, Hyper_R
+		return ModHyper
+	case 0xffe7, 0xffe8: // Meta_L, Meta_R
+		return ModMeta
+	case 0xfe03, 0xff7e: // ISO_Level3_Shift, Mode_switch
+		return ModLevelThree
+	case 0xfe11: // ISO_Level5_Shift
+		return ModLevelFive
+	}
+	return 0
+}
+
+// keyText extracts the text a press produced from its legacy bytes:
+// plain printable text (dead-key composition included), nothing for
+// escape sequences or ctrl/alt/super/hyper/meta combinations.
+func keyText(state uint16, b []byte) string {
+	if len(b) == 0 || state&(ModCtrl|ModAlt|ModSuper|ModHyper|ModMeta) != 0 {
+		return ""
+	}
+	for _, r := range string(b) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return ""
+		}
+	}
+	if !utf8.Valid(b) {
+		return ""
+	}
+	return string(b)
+}
+
+// releaseEvent builds the release counterpart of a stored press.
+// state is the current semantic modifier state; a modifier key's own
+// bit is cleared unless another still-pressed key holds it (lock
+// keys keep the locked state the backend reports).
+func releaseEvent(stored KeyPressEvent, state uint16, stillPressed []KeyPressEvent) KeyPressEvent {
+	ev := stored
+	ev.Type = KeyRelease
+	ev.Bytes = nil
+	ev.Action = ActionNone
+	ev.Text = ""
+	ev.State = state
+	if bit := modifierBitForKeysym(stored.KeySym); bit != 0 && bit != ModLock && bit != ModNumLock {
+		held := false
+		for _, other := range stillPressed {
+			if other.Detail != stored.Detail && modifierBitForKeysym(other.KeySym) == bit {
+				held = true
+				break
+			}
+		}
+		if !held {
+			ev.State &^= bit
+		}
+	}
+	return ev
+}
+
+// repeatEvent builds an autorepeat of a stored press at the current
+// modifier state. With unchanged chord modifiers it replays the
+// press exactly (dead-key composition included); when modifiers
+// changed mid-hold the chord is retranslated, as X11 autorepeat
+// would report it.
+func (kh *KeyHandler) repeatEvent(stored KeyPressEvent, state uint16, appCursor, altScreen bool) KeyPressEvent {
+	ev := stored
+	ev.Type = KeyRepeat
+	ev.State = state
+	if isDeadKeysym(xproto.Keysym(stored.KeySym)) ||
+		state&modChordMask != stored.State&modChordMask {
+		b, act := kh.translateKeysym(xproto.Keysym(stored.KeySym), state, appCursor, altScreen)
+		ev.Bytes, ev.Action = b, act
+		ev.Text = keyText(state, b)
+	}
+	return ev
 }
 
 var legacyGreekCyrillicKeysyms = map[xproto.Keysym]rune{
@@ -1009,8 +1207,27 @@ func KeysymToRune(keysym xproto.Keysym) (rune, bool) {
 	}
 
 	if keysym >= 0x0100 && keysym <= 0x10ffff && (keysym < 0xff00 || keysym > 0xffff) {
+		// Direct code point keysyms; vendor keysyms above
+		// 0x10ffff (XF86 media keys and friends) have no rune.
 		return rune(keysym), true
 	}
 
 	return 0, false
+}
+
+// synthesizedReleases builds release events for keys still held when
+// focus or the keyboard goes away; their physical releases happen
+// elsewhere and would otherwise never be reported. Modifier bits of
+// every key being released are cleared from each release's State.
+func synthesizedReleases(stored []KeyPressEvent) []KeyPressEvent {
+	var releasedBits uint16
+	for _, ev := range stored {
+		releasedBits |= modifierBitForKeysym(ev.KeySym)
+	}
+	sort.Slice(stored, func(i, j int) bool { return stored[i].Detail < stored[j].Detail })
+	out := make([]KeyPressEvent, 0, len(stored))
+	for _, ev := range stored {
+		out = append(out, releaseEvent(ev, ev.State&^releasedBits, nil))
+	}
+	return out
 }

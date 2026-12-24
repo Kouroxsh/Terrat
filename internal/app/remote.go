@@ -90,8 +90,10 @@ func (a *App) refreshHosts() {
 }
 
 // Reserve space above each remote grid so the badge never hides the prompt.
+// layoutIn honours a zoomed pane: hidden panes get no rect and keep
+// their size until the zoom ends.
 func (a *App) paneLayout(t *Tab, area Rect) (map[*Pane]Rect, []Rect) {
-	rects, gaps := layout(t.root, area, a.charW, a.charH)
+	rects, gaps := t.layoutIn(area, a.charW, a.charH)
 	for p, r := range rects {
 		p.badge = Rect{}
 		h := a.charH + 4

@@ -4,11 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
-	"github.com/Kouroxsh/Terrat/internal/config"
-	"github.com/Kouroxsh/Terrat/internal/diagnostics"
 	"github.com/Kouroxsh/Terrat/internal/platform"
 	"github.com/Kouroxsh/Terrat/internal/render"
 	"github.com/Kouroxsh/Terrat/internal/terminal"
@@ -40,58 +37,101 @@ func (a *App) sendMouseEvent(btn int, press bool, pixelX, pixelY int, state uint
 	return a.sendMouseEventTo(p, a.activeRect(), btn, press, pixelX, pixelY, state)
 }
 
+// sendMouseEventTo reports a mouse press, release or motion to p's
+// program when it enabled mouse tracking. btn is the xterm button
+// code without modifiers: 0/1/2 for left/middle/right, 64/65 for
+// wheel up/down, 32+button for motion with a button held, 35 for
+// motion with none. Motion is only reported at the DEC level the
+// program asked for: 1000 press/release only, 1002 adds motion while
+// a button is held, 1003 adds all motion. Encoding follows the
+// program's choice: SGR (1006) first, then URXVT (1015), then the
+// legacy X10 form, which cannot express releases or coordinates past
+// 223 and so drops those.
 func (a *App) sendMouseEventTo(p *Pane, r Rect, btn int, press bool, pixelX, pixelY int, state uint16) bool {
-	curTerm := p.Term
-	curPTY := p.PTY
-	if !curTerm.MouseTracking() {
+	cx, cy := a.toCellCoordsIn(r, pixelX, pixelY)
+	data, ok := encodeMouseEvent(p.Term, btn, press, cx+1, cy+1, state)
+	if !ok {
 		return false
 	}
-	cx, cy := a.toCellCoordsIn(r, pixelX, pixelY)
-	col := cx + 1
-	row := cy + 1
+	writePTY(p.PTY, data)
+	return true
+}
 
+// encodeMouseEvent is the wire form of a mouse report at 1-based
+// col/row, or ok=false when the program's DEC level or encoding
+// cannot express it.
+func encodeMouseEvent(term *terminal.Terminal, btn int, press bool, col, row int, state uint16) ([]byte, bool) {
+	mode := term.MouseMode()
+	if mode == terminal.MouseModeNone {
+		return nil, false
+	}
+	isMotion := btn >= 32 && btn < 64
+	if isMotion {
+		switch mode {
+		case terminal.MouseModeAnyEvent:
+		case terminal.MouseModeButtonEvent:
+			if btn == 35 {
+				return nil, false // no button held: 1002 stays silent
+			}
+		default:
+			return nil, false
+		}
+	}
 	cb := btn
-	if (state & platform.ModShift) != 0 {
+	if state&platform.ModShift != 0 {
 		cb |= 4
 	}
-	if (state & platform.ModAlt) != 0 {
+	if state&platform.ModAlt != 0 {
 		cb |= 8
 	}
-	if (state & platform.ModCtrl) != 0 {
+	if state&platform.ModCtrl != 0 {
 		cb |= 16
 	}
-
-	if curTerm.MouseSGR() {
+	switch {
+	case term.MouseSGR():
 		terminator := 'M'
 		if !press {
 			terminator = 'm'
 		}
-		seq := fmt.Sprintf("\x1b[<%d;%d;%d%c", cb, col, row, terminator)
-		writePTY(curPTY, []byte(seq))
-		return true
-	} else if press {
-		if col > 223 {
-			col = 223
+		return []byte(fmt.Sprintf("\x1b[<%d;%d;%d%c", cb, col, row, terminator)), true
+	case term.MouseURXVT():
+		// CSI 32+button ; col ; row M. Releases use button code 3,
+		// like the legacy form; there is no release terminator.
+		if !press && !isMotion {
+			cb = (cb &^ 3) | 3
 		}
-		if row > 223 {
-			row = 223
+		return []byte(fmt.Sprintf("\x1b[%d;%d;%dM", cb+32, col, row)), true
+	case press || isMotion:
+		if col > 223 || row > 223 {
+			return nil, false
 		}
-		b := []byte{0x1b, '[', 'M', byte(cb + 32), byte(col + 32), byte(row + 32)}
-		writePTY(curPTY, b)
-		return true
+		return []byte{0x1b, '[', 'M', byte(cb + 32), byte(col + 32), byte(row + 32)}, true
 	}
-	return false
+	return nil, false
 }
 
+// mouseMotionBtn is the button code for a motion report given the
+// button currently held (-1 for none).
+func mouseMotionBtn(held int) int {
+	if held < 0 {
+		return 35
+	}
+	return 32 + held
+}
+
+// toggleRewind flips the Rewind opt-in and persists it. Turning it
+// off stops capture and clears this window's in-memory timelines, but
+// deliberately does not delete stored entries: disabling is a pause,
+// not an erase. Deletion is explicit, in the review UI.
 func (a *App) toggleRewind() {
 	a.setRewind(!a.config.Rewind)
-	if err := config.Save(a.config); err != nil {
+	if err := a.saveConfig(); err != nil {
 		a.setRewind(false)
 		a.showNotice("Rewind off here. Could not save preference")
 	} else if a.config.Rewind {
 		a.showNotice("Rewind on: visible secrets can be captured")
 	} else {
-		a.showNotice("Rewind off and cleared in this window")
+		a.showNotice("Rewind off; stored history kept (clear it in review)")
 	}
 }
 
@@ -101,16 +141,16 @@ func (a *App) executeSettingsAction(item render.PrefOption, isSecondaryAction bo
 		a.toggleRewind()
 	case "layout":
 		a.config.RestoreLayout = !a.config.RestoreLayout
-		if a.config.RestoreLayout {
-			a.saveLayout()
+		if err := a.sessionEnabledChanged(a.config.RestoreLayout); err != nil {
+			a.showNotice("Session save failed: " + err.Error())
 		}
-		_ = config.Save(a.config)
+		_ = a.saveConfig()
 	case "confirm_prod":
 		a.config.ConfirmProdPaste = !a.config.ConfirmProdPaste
-		_ = config.Save(a.config)
+		_ = a.saveConfig()
 	case "diagnostics":
 		a.config.Diagnostics = !a.config.Diagnostics
-		_ = config.Save(a.config)
+		_ = a.saveConfig()
 		if !a.config.Diagnostics {
 			a.activeDiag = nil
 		} else {
@@ -118,7 +158,7 @@ func (a *App) executeSettingsAction(item render.PrefOption, isSecondaryAction bo
 		}
 	case "ghost_text":
 		a.config.GhostText = !a.config.GhostText
-		_ = config.Save(a.config)
+		_ = a.saveConfig()
 		if !a.config.GhostText {
 			a.activeGhostText = ""
 		} else {
@@ -126,7 +166,7 @@ func (a *App) executeSettingsAction(item render.PrefOption, isSecondaryAction bo
 		}
 	case "sanitize_paste":
 		a.config.SanitizePaste = !a.config.SanitizePaste
-		_ = config.Save(a.config)
+		_ = a.saveConfig()
 	case "search":
 		a.isSearchOpen = !a.isSearchOpen
 		if a.isSearchOpen {
@@ -149,7 +189,7 @@ func (a *App) executeSettingsAction(item render.PrefOption, isSecondaryAction bo
 		}
 		a.config.Theme = themesList[nextIdx]
 		a.savedThemeID = a.config.Theme
-		_ = config.Save(a.config)
+		_ = a.saveConfig()
 		a.activeTheme = terminal.ResolveTheme(a.savedThemeID, a.systemIsDark)
 		for _, p := range a.paneByID {
 			p.Term.SetTheme(a.activeTheme)
@@ -178,18 +218,106 @@ func (a *App) executeSettingsAction(item render.PrefOption, isSecondaryAction bo
 			nextIdx = (curIdx - 1 + len(opacities)) % len(opacities)
 		}
 		a.config.Opacity = opacities[nextIdx]
-		_ = config.Save(a.config)
+		_ = a.saveConfig()
 		a.win.SetOpacity(a.config.Opacity)
 	}
 	a.triggerRedraw()
 }
 
+// updateLinkHover tracks the OSC 8 hyperlink under the pointer, in
+// whichever visible pane it is, and tells the canvas to underline it.
+func (a *App) updateLinkHover(x, y int) {
+	var link *terminal.Hyperlink
+	if p := a.paneHitAt(x, y); p != nil {
+		if r, ok := a.rects[p]; ok && r.contains(x, y) {
+			cx, cy := a.toCellCoordsIn(r, x, y)
+			if hl, found := p.Term.HyperlinkAt(cx, cy); found {
+				link = &hl
+			}
+		}
+	}
+	same := (link == nil && a.hoveredLink == nil) ||
+		(link != nil && a.hoveredLink != nil && *link == *a.hoveredLink)
+	if same {
+		return
+	}
+	a.hoveredLink = link
+	if link != nil {
+		a.canvas.SetHoveredLink(link.ID, link.URI)
+	} else {
+		a.canvas.SetHoveredLink("", "")
+	}
+	a.triggerRedraw()
+}
+
+// updateURLHover tracks a plain-text URL under the pointer in the
+// focused pane, for Ctrl+click.
+func (a *App) updateURLHover(x, y int) {
+	activeTerm := a.activePane().Term
+	cx, cy := a.toCellCoords(x, y)
+	rowStr := activeTerm.GetViewportRowString(cy)
+	var foundURL *render.URLRange
+	for _, m := range urlRegex.FindAllStringIndex(rowStr, -1) {
+		// Regex offsets are bytes; grid columns are runes.
+		startCol := utf8.RuneCountInString(rowStr[:m[0]])
+		endCol := utf8.RuneCountInString(rowStr[:m[1]])
+		if cx >= startCol && cx < endCol {
+			urlStr := strings.TrimRight(rowStr[m[0]:m[1]], ".,;:!?)'\"")
+			foundURL = &render.URLRange{
+				Row:      cy,
+				StartCol: startCol,
+				EndCol:   startCol + utf8.RuneCountInString(urlStr) - 1,
+				URL:      urlStr,
+			}
+			break
+		}
+	}
+	same := (foundURL == nil && a.hoveredURL == nil) ||
+		(foundURL != nil && a.hoveredURL != nil &&
+			foundURL.URL == a.hoveredURL.URL && foundURL.Row == a.hoveredURL.Row &&
+			foundURL.StartCol == a.hoveredURL.StartCol)
+	if same {
+		return
+	}
+	a.hoveredURL = foundURL
+	a.triggerRedraw()
+}
+
+// reportFocus sends DEC 1004 focus in/out to the focused pane's
+// program, when it asked for focus reporting.
+func (a *App) reportFocus(focused bool) {
+	if p := a.activePane(); p != nil {
+		if data := p.Term.FocusEvent(focused); len(data) > 0 {
+			writePTY(p.PTY, data)
+		}
+	}
+}
+
 func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEventCh <-chan platform.Event) bool {
 	if _, isClose := ev.(platform.CloseRequestEvent); isClose {
-		if a.config != nil {
-			a.saveLayout()
-		}
+		// Run closes the app (session save, clean-exit mark) on exit.
 		return true
+	}
+	if key, ok := ev.(platform.KeyPressEvent); ok {
+		// The release guard comes first, before every modal: a release
+		// is never a shortcut, never modal input and never legacy
+		// bytes. It is reported to the program only when the press
+		// was not consumed and the kitty flags ask for it.
+		if key.Type == platform.KeyRelease {
+			a.handleKeyRelease(key)
+			return false
+		}
+		if a.welcome != nil {
+			a.recordConsumed(key, consumedKey{modal: true})
+			if handled, exit := a.handleWelcomeEvent(ev, pendingEvent, xEventCh); handled {
+				return exit
+			}
+		}
+		if a.activePane() == nil {
+			return false
+		}
+		a.handleKeyEvent(key)
+		return false
 	}
 	if a.welcome != nil {
 		if handled, exit := a.handleWelcomeEvent(ev, pendingEvent, xEventCh); handled {
@@ -199,42 +327,23 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 	if a.activePane() == nil {
 		return false
 	}
-	if a.config != nil && a.config.Rewind {
-		if key, ok := ev.(platform.KeyPressEvent); ok && key.KeySym == 0xffff && key.State&(platform.ModCtrl|platform.ModShift|platform.ModAlt) == platform.ModCtrl|platform.ModShift {
-			a.toggleRewind()
-			return false
-		}
-		if a.review != nil {
-			a.syncErase(a.activePane())
-		}
-	}
 	if a.review != nil && a.reviewEvent(ev) {
 		return false
 	}
 	if a.pendingPaste != "" {
-		switch e := ev.(type) {
-		case platform.KeyPressEvent:
-			if e.KeySym >= 0xffe1 && e.KeySym <= 0xffee {
-				return false
-			}
-			text := a.pendingPaste
-			a.pendingPaste = ""
-			if (e.KeySym == 0xff0d || e.KeySym == 0xff8d) && a.activePane().PTY.ForegroundSSH() == a.pasteHost {
-				a.currentInputBuffer = ""
-				a.doWritePastedText(text)
-			}
-			a.triggerRedraw()
-			return false
-		case platform.ButtonPressEvent, platform.FocusOutEvent:
+		switch ev.(type) {
+		case platform.ButtonPressEvent:
 			a.pendingPaste = ""
 			a.triggerRedraw()
 			return false
+		case platform.FocusOutEvent:
+			// Cancel the confirmation, but let focus handling run.
+			a.pendingPaste = ""
 		case platform.PasteNotifyEvent, platform.ButtonReleaseEvent, platform.MotionNotifyEvent:
 			return false
 		}
 	}
 	activeTerm := a.activePane().Term
-	activePTY := a.activePane().PTY
 
 	switch e := ev.(type) {
 	case platform.MotionNotifyEvent:
@@ -257,130 +366,123 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 			}
 		}
 		e = lastMotion
+		x, y := int(e.EventX), int(e.EventY)
+
+		// Pane/tab drags (divider, tab reorder, Ctrl+Shift pane drag)
+		// own motion while they run.
+		if a.paneOpsMouseMotion(x, y, e.State) {
+			return false
+		}
 
 		if a.isDraggingScrollbar {
-			if (e.State & platform.ButtonMask1) != 0 {
-				a.updateScrollbar(int(e.EventY))
+			if e.State&platform.ButtonMask1 != 0 {
+				a.updateScrollbar(y)
 			}
 			return false
 		}
 
-		if (e.State&platform.ButtonMask1) != 0 && a.isSelecting {
-			rawY := int(e.EventY)
-			rawX := int(e.EventX)
-			gridEndY := a.gridStartY + (a.paneRows * a.charH)
-			cx, cy := a.toCellCoords(rawX, rawY)
-			cx = a.canvas.LogicalColumnAt(rawX, cy, cx)
+		if e.State&platform.ButtonMask1 != 0 && a.isSelecting {
+			gridEndY := a.gridStartY + a.paneRows*a.charH
+			cx, cy := a.toCellCoords(x, y)
+			cx = a.canvas.LogicalColumnAt(x, cy, cx)
 			a.lastDragCol = cx
-
-			if rawY < a.gridStartY {
-				dist := (a.gridStartY-rawY)/a.charH + 1
-				if dist > 5 {
-					dist = 5
-				}
+			switch {
+			case y < a.gridStartY:
+				dist := min((a.gridStartY-y)/a.charH+1, 5)
 				a.dragScrollDelta = dist
 				activeTerm.ScrollKeepSelection(a.dragScrollDelta)
 				activeTerm.UpdateSelection(cx, 0)
-			} else if rawY >= gridEndY {
-				dist := (rawY-gridEndY)/a.charH + 1
-				if dist > 5 {
-					dist = 5
-				}
+			case y >= gridEndY:
+				dist := min((y-gridEndY)/a.charH+1, 5)
 				a.dragScrollDelta = -dist
 				activeTerm.ScrollKeepSelection(a.dragScrollDelta)
 				activeTerm.UpdateSelection(cx, a.paneRows-1)
-			} else {
+			default:
 				a.dragScrollDelta = 0
 				activeTerm.UpdateSelection(cx, cy)
 			}
 			a.triggerRedraw()
-		} else {
-			isCtrl := (e.State & platform.ModCtrl) != 0
-			if isCtrl && a.activeRect().contains(int(e.EventX), int(e.EventY)) {
-				cx, cy := a.toCellCoords(int(e.EventX), int(e.EventY))
+			return false
+		}
 
-				rowStr := activeTerm.GetViewportRowString(cy)
-				matches := urlRegex.FindAllStringIndex(rowStr, -1)
-				var foundURL *render.URLRange
-				for _, m := range matches {
-					// Regex offsets are bytes; grid columns are runes.
-					startCol := utf8.RuneCountInString(rowStr[:m[0]])
-					endCol := utf8.RuneCountInString(rowStr[:m[1]])
-					if cx >= startCol && cx < endCol {
-						rawURL := rowStr[m[0]:m[1]]
-						urlStr := strings.TrimRight(rawURL, ".,;:!?)'\"")
-						foundURL = &render.URLRange{
-							Row:      cy,
-							StartCol: startCol,
-							EndCol:   startCol + utf8.RuneCountInString(urlStr) - 1,
-							URL:      urlStr,
-						}
-						break
-					}
+		// Mouse reporting motion (DEC 1002/1003): the program under the
+		// pointer gets it, unless Shift is held for selection. A held
+		// button reported earlier keeps reporting even over another
+		// pane, to the pane that took the press.
+		if e.State&platform.ModShift == 0 {
+			held := -1
+			if a.mouseBtnHeld {
+				held = a.mouseHeldBtn
+			}
+			if held >= 0 {
+				if a.sendMouseEvent(mouseMotionBtn(held), true, x, y, e.State) {
+					return false
 				}
-				if foundURL != nil {
-					if a.hoveredURL == nil || a.hoveredURL.URL != foundURL.URL || a.hoveredURL.Row != foundURL.Row || a.hoveredURL.StartCol != foundURL.StartCol {
-						a.hoveredURL = foundURL
+			} else if p := a.paneHitAt(x, y); p != nil {
+				if a.sendMouseEventTo(p, a.rects[p], mouseMotionBtn(-1), true, x, y, e.State) {
+					return false
+				}
+			}
+		}
+
+		// Hover: OSC 8 hyperlinks underline under the pointer; plain
+		// URLs highlight only with Ctrl held (and not Ctrl+Shift,
+		// which starts a pane drag). Ctrl+click opens either.
+		isCtrl := e.State&platform.ModCtrl != 0
+		isShift := e.State&platform.ModShift != 0
+		a.updateLinkHover(x, y)
+		if isCtrl && !isShift && a.activeRect().contains(x, y) {
+			a.updateURLHover(x, y)
+		} else if a.hoveredURL != nil {
+			a.hoveredURL = nil
+			a.triggerRedraw()
+		}
+
+		switch {
+		case isCtrl && !isShift && (a.hoveredURL != nil || a.hoveredLink != nil):
+			a.win.SetCursorType(platform.CursorPointer)
+		default:
+			if cursor, ok := a.dividerCursorAt(x, y); ok {
+				a.win.SetCursorType(cursor)
+				break
+			}
+			dir := platform.GetResizeDirection(x, y, int(a.currentWidth), int(a.currentHeight), 8)
+			switch dir {
+			case platform.ResizeTopLeft:
+				a.win.SetCursorType(platform.CursorResizeTopLeft)
+			case platform.ResizeTop:
+				a.win.SetCursorType(platform.CursorResizeTop)
+			case platform.ResizeTopRight:
+				a.win.SetCursorType(platform.CursorResizeTopRight)
+			case platform.ResizeRight:
+				a.win.SetCursorType(platform.CursorResizeRight)
+			case platform.ResizeBottomRight:
+				a.win.SetCursorType(platform.CursorResizeBottomRight)
+			case platform.ResizeBottom:
+				a.win.SetCursorType(platform.CursorResizeBottom)
+			case platform.ResizeBottomLeft:
+				a.win.SetCursorType(platform.CursorResizeBottomLeft)
+			case platform.ResizeLeft:
+				a.win.SetCursorType(platform.CursorResizeLeft)
+			default:
+				if a.overScrollbar(x, y) && activeTerm.ScrollbackLen() > 0 {
+					a.win.SetCursorType(platform.CursorDefault)
+				} else if y < render.HeaderHeight {
+					isPointer := x <= 65 ||
+						(a.canvas.NewTabHitBox[1] > 0 && x >= a.canvas.NewTabHitBox[0] && x <= a.canvas.NewTabHitBox[1])
+					for _, hb := range a.canvas.TabHitBoxes {
+						if x >= hb.CloseX && x <= hb.CloseEndX {
+							isPointer = true
+							break
+						}
+					}
+					if isPointer {
 						a.win.SetCursorType(platform.CursorPointer)
-						a.triggerRedraw()
+					} else {
+						a.win.SetCursorType(platform.CursorDefault)
 					}
 				} else {
-					if a.hoveredURL != nil {
-						a.hoveredURL = nil
-						a.win.SetCursorType(platform.CursorText)
-						a.triggerRedraw()
-					}
-				}
-			} else {
-				if a.hoveredURL != nil {
-					a.hoveredURL = nil
-					a.triggerRedraw()
-				}
-
-				dir := platform.GetResizeDirection(int(e.EventX), int(e.EventY), int(a.currentWidth), int(a.currentHeight), 8)
-				switch dir {
-				case platform.ResizeTopLeft:
-					a.win.SetCursorType(platform.CursorResizeTopLeft)
-				case platform.ResizeTop:
-					a.win.SetCursorType(platform.CursorResizeTop)
-				case platform.ResizeTopRight:
-					a.win.SetCursorType(platform.CursorResizeTopRight)
-				case platform.ResizeRight:
-					a.win.SetCursorType(platform.CursorResizeRight)
-				case platform.ResizeBottomRight:
-					a.win.SetCursorType(platform.CursorResizeBottomRight)
-				case platform.ResizeBottom:
-					a.win.SetCursorType(platform.CursorResizeBottom)
-				case platform.ResizeBottomLeft:
-					a.win.SetCursorType(platform.CursorResizeBottomLeft)
-				case platform.ResizeLeft:
-					a.win.SetCursorType(platform.CursorResizeLeft)
-				default:
-					if a.overScrollbar(int(e.EventX), int(e.EventY)) && activeTerm.ScrollbackLen() > 0 {
-						a.win.SetCursorType(platform.CursorDefault)
-					} else if int(e.EventY) < render.HeaderHeight {
-						mx := int(e.EventX)
-						isPointer := false
-						if a.canvas.NewTabHitBox[1] > 0 && mx >= a.canvas.NewTabHitBox[0] && mx <= a.canvas.NewTabHitBox[1] {
-							isPointer = true
-						} else if mx <= 65 {
-							isPointer = true
-						} else {
-							for _, hb := range a.canvas.TabHitBoxes {
-								if mx >= hb.CloseX && mx <= hb.CloseEndX {
-									isPointer = true
-									break
-								}
-							}
-						}
-						if isPointer {
-							a.win.SetCursorType(platform.CursorPointer)
-						} else {
-							a.win.SetCursorType(platform.CursorDefault)
-						}
-					} else {
-						a.win.SetCursorType(platform.CursorText)
-					}
+					a.win.SetCursorType(platform.CursorText)
 				}
 			}
 		}
@@ -401,9 +503,21 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 
 		switch e.Detail {
 		case 1:
-			if isCtrl && a.hoveredURL != nil {
-				openURL(a.hoveredURL.URL)
-				return false
+			// Ctrl+click opens a link; Ctrl+Shift+press is a pane
+			// drag instead, so Shift excludes the click.
+			if isCtrl && e.State&platform.ModShift == 0 {
+				a.updateLinkHover(int(e.EventX), int(e.EventY))
+				if a.hoveredLink != nil {
+					openURL(a.hoveredLink.URI)
+					return false
+				}
+				if a.activeRect().contains(int(e.EventX), int(e.EventY)) {
+					a.updateURLHover(int(e.EventX), int(e.EventY))
+				}
+				if a.hoveredURL != nil {
+					openURL(a.hoveredURL.URL)
+					return false
+				}
 			}
 
 			if a.isPrefOpen {
@@ -437,11 +551,16 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 				return false
 			}
 
+			// Divider, tab and Ctrl+Shift pane drags start here.
+			if a.paneOpsMousePress(int(e.EventX), int(e.EventY), e.State) {
+				return false
+			}
+
 			if int(e.EventY) >= render.HeaderHeight {
 				if p := a.paneHitAt(int(e.EventX), int(e.EventY)); p != nil && p != a.activePane() {
 					a.focusPane(p)
 					a.renderScreen(true)
-					activeTerm, activePTY = p.Term, p.PTY
+					activeTerm = p.Term
 				}
 			}
 
@@ -529,6 +648,7 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 
 			if activeTerm.MouseTracking() && (e.State&platform.ModShift) == 0 {
 				if a.sendMouseEvent(0, true, int(e.EventX), int(e.EventY), e.State) {
+					a.mouseBtnHeld, a.mouseHeldBtn = true, 0
 					return false
 				}
 			}
@@ -594,6 +714,7 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 			}
 			if activeTerm.MouseTracking() && (e.State&platform.ModShift) == 0 {
 				if a.sendMouseEvent(1, true, int(e.EventX), int(e.EventY), e.State) {
+					a.mouseBtnHeld, a.mouseHeldBtn = true, 1
 					return false
 				}
 			}
@@ -605,6 +726,7 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 			}
 			if activeTerm.MouseTracking() && (e.State&platform.ModShift) == 0 {
 				if a.sendMouseEvent(2, true, int(e.EventX), int(e.EventY), e.State) {
+					a.mouseBtnHeld, a.mouseHeldBtn = true, 2
 					return false
 				}
 			}
@@ -682,7 +804,10 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 		}
 
 	case platform.ButtonReleaseEvent:
-		if activeTerm.MouseTracking() && (e.State&platform.ModShift) == 0 {
+		if e.Detail == 1 && a.paneOpsMouseRelease(int(e.EventX), int(e.EventY)) {
+			return false
+		}
+		if e.State&platform.ModShift == 0 {
 			btn := -1
 			switch e.Detail {
 			case 1:
@@ -692,9 +817,23 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 			case 3:
 				btn = 2
 			}
-			if btn >= 0 && a.sendMouseEvent(btn, false, int(e.EventX), int(e.EventY), e.State) {
-				return false
+			if btn >= 0 {
+				// Release goes to the pane under the pointer when
+				// there is one, else the focused pane: a press
+				// reported to a program should see its release.
+				releasePane, releaseRect := a.activePane(), a.activeRect()
+				if p := a.paneHitAt(int(e.EventX), int(e.EventY)); p != nil {
+					releasePane, releaseRect = p, a.rects[p]
+				}
+				if a.mouseBtnHeld && a.mouseHeldBtn == btn {
+					a.mouseBtnHeld = false
+				}
+				if a.sendMouseEventTo(releasePane, releaseRect, btn, false, int(e.EventX), int(e.EventY), e.State) {
+					return false
+				}
 			}
+		} else if e.Detail >= 1 && e.Detail <= 3 && a.mouseBtnHeld && a.mouseHeldBtn == int(e.Detail)-1 {
+			a.mouseBtnHeld = false
 		}
 		if e.Detail == 1 {
 			if a.isDraggingScrollbar {
@@ -710,362 +849,6 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 					}
 				} else {
 					activeTerm.ClearSelection()
-					a.triggerRedraw()
-				}
-			}
-		}
-
-	case platform.KeyPressEvent:
-
-		keysym := e.KeySym
-		data := string(e.Bytes)
-		action := e.Action
-
-		if !a.isPrefOpen && !a.isSearchOpen && e.State&(platform.ModCtrl|platform.ModShift|platform.ModAlt) == platform.ModCtrl|platform.ModShift {
-			switch keysym {
-			case 'r', 'R':
-				a.openReview(false)
-				return false
-			case 'g', 'G':
-				a.openReview(true)
-				return false
-			case 'y', 'Y':
-				if !a.config.Rewind {
-					a.showNotice("Enable Rewind in Preferences")
-					return false
-				}
-				_, output := activeTerm.Outputs()
-				if output != "" {
-					a.win.SetClipboard(output)
-					a.showNotice("Copied last output")
-				} else {
-					a.showNotice("No captured output")
-				}
-				return false
-			}
-		}
-		if action == platform.ActionPreferences {
-			a.isPrefOpen = !a.isPrefOpen
-			if a.isPrefOpen {
-				a.prefIndex = 0
-			}
-			a.triggerRedraw()
-			return false
-		}
-
-		if a.isPrefOpen {
-			items := getSettingsItems(a.config, a.isSearchOpen)
-			switch keysym {
-			case 0xff52, 'k', 'K':
-				if a.prefIndex > 0 {
-					a.prefIndex--
-				} else {
-					a.prefIndex = len(items) - 1
-				}
-				a.triggerRedraw()
-			case 0xff54, 'j', 'J':
-				if a.prefIndex < len(items)-1 {
-					a.prefIndex++
-				} else {
-					a.prefIndex = 0
-				}
-				a.triggerRedraw()
-			case 0xff51, 'h', 'H', '-':
-				if a.prefIndex >= 0 && a.prefIndex < len(items) {
-					a.executeSettingsAction(items[a.prefIndex], true)
-				}
-			case 0xff53, 'l', 'L', '+', '=':
-				if a.prefIndex >= 0 && a.prefIndex < len(items) {
-					a.executeSettingsAction(items[a.prefIndex], false)
-				}
-			case 0xff0d, ' ':
-				if a.prefIndex >= 0 && a.prefIndex < len(items) {
-					a.executeSettingsAction(items[a.prefIndex], false)
-				}
-			case 0xff1b, 'q', 'Q':
-				a.isPrefOpen = false
-				a.triggerRedraw()
-			case '1', '2', '3', '4', '5', '6', '7', '8', '9', '0':
-				idx := int(keysym - '1')
-				if keysym == '0' {
-					idx = 9
-				}
-				if idx >= 0 && idx < len(items) {
-					a.prefIndex = idx
-					a.executeSettingsAction(items[a.prefIndex], false)
-				}
-			}
-			return false
-		}
-
-		if action == platform.ActionSearch {
-			a.isSearchOpen = !a.isSearchOpen
-			if !a.isSearchOpen {
-				a.searchMatches = nil
-			} else {
-				a.updateSearchMatches()
-				a.scrollToActiveMatch()
-			}
-			a.triggerRedraw()
-			return false
-		}
-
-		if a.isSearchOpen {
-			isShift := (e.State & platform.ModShift) != 0
-			isCtrl := (e.State & platform.ModCtrl) != 0
-			isAlt := (e.State & platform.ModAlt) != 0
-
-			switch keysym {
-			case 0xff1b:
-				a.isSearchOpen = false
-				a.searchMatches = nil
-				a.triggerRedraw()
-			case 0xff0d:
-				if len(a.searchMatches) > 0 {
-					if isShift {
-						a.activeSearchIdx = (a.activeSearchIdx - 1 + len(a.searchMatches)) % len(a.searchMatches)
-					} else {
-						a.activeSearchIdx = (a.activeSearchIdx + 1) % len(a.searchMatches)
-					}
-					a.scrollToActiveMatch()
-					a.triggerRedraw()
-				}
-			case 0xff08:
-				if len(a.searchQuery) > 0 {
-					rs := []rune(a.searchQuery)
-					a.searchQuery = string(rs[:len(rs)-1])
-					a.updateSearchMatches()
-					a.scrollToActiveMatch()
-					a.triggerRedraw()
-				}
-			case 0xff52:
-				if len(a.searchMatches) > 0 {
-					a.activeSearchIdx = (a.activeSearchIdx - 1 + len(a.searchMatches)) % len(a.searchMatches)
-					a.scrollToActiveMatch()
-					a.triggerRedraw()
-				}
-			case 0xff54:
-				if len(a.searchMatches) > 0 {
-					a.activeSearchIdx = (a.activeSearchIdx + 1) % len(a.searchMatches)
-					a.scrollToActiveMatch()
-					a.triggerRedraw()
-				}
-			default:
-				if !isCtrl && !isAlt {
-					if len(data) > 0 && utf8.ValidString(data) {
-						var added bool
-						for _, r := range data {
-							if r >= 32 && r != 0x7f && unicode.IsPrint(r) {
-								a.searchQuery += string(r)
-								added = true
-							}
-						}
-						if added {
-							a.updateSearchMatches()
-							a.scrollToActiveMatch()
-							a.triggerRedraw()
-						}
-					}
-				}
-			}
-			return false
-		}
-
-		if action == platform.ActionZoomIn || action == platform.ActionZoomOut || action == platform.ActionZoomReset {
-			a.applyZoom(action)
-			return false
-		}
-
-		if action == platform.ActionToggleDiagnostics {
-			a.config.Diagnostics = !a.config.Diagnostics
-			_ = config.Save(a.config)
-			if !a.config.Diagnostics {
-				a.activeDiag = nil
-			} else {
-				a.updateDiagnostics()
-			}
-			a.triggerRedraw()
-			return false
-		}
-
-		switch action {
-		case platform.ActionNewTab:
-			if err := a.openTab(""); err != nil {
-				a.reportTabError(err)
-			}
-			return false
-		case platform.ActionCloseTab:
-			if p := a.activePane(); p != nil {
-				a.closePane(p)
-			}
-			return false
-		case platform.ActionSplitVertical:
-			a.splitFocused(SplitVertical)
-			return false
-		case platform.ActionSplitHorizontal:
-			a.splitFocused(SplitHorizontal)
-			return false
-		case platform.ActionFocusLeft:
-			a.moveFocus(FocusLeft)
-			return false
-		case platform.ActionFocusRight:
-			a.moveFocus(FocusRight)
-			return false
-		case platform.ActionFocusUp:
-			a.moveFocus(FocusUp)
-			return false
-		case platform.ActionFocusDown:
-			a.moveFocus(FocusDown)
-			return false
-		case platform.ActionNextTab:
-			if len(a.tabs) > 1 {
-				a.switchTab((a.activeTabIdx + 1) % len(a.tabs))
-			}
-			return false
-		case platform.ActionPrevTab:
-			if len(a.tabs) > 1 {
-				a.switchTab((a.activeTabIdx - 1 + len(a.tabs)) % len(a.tabs))
-			}
-			return false
-		default:
-			if action >= platform.ActionSwitchTab1 && action <= platform.ActionSwitchTab9 {
-				tIdx := int(action - platform.ActionSwitchTab1)
-				if tIdx < len(a.tabs) {
-					a.switchTab(tIdx)
-				}
-				return false
-			}
-		}
-
-		switch action {
-		case platform.ActionCopy:
-			if activeTerm.HasSelection() {
-				text := activeTerm.GetSelectedText()
-				if text != "" {
-					a.win.SetClipboard(text)
-					a.win.SetPrimary(text)
-				}
-				activeTerm.ClearSelection()
-				a.triggerRedraw()
-			}
-		case platform.ActionPaste:
-			a.win.Paste()
-		case platform.ActionSelectAll:
-			activeTerm.SelectAll()
-			if txt := activeTerm.GetSelectedText(); txt != "" {
-				a.win.SetPrimary(txt)
-			}
-			a.triggerRedraw()
-			return false
-		case platform.ActionScrollUp:
-			if activeTerm.IsAlt() {
-				writePTY(activePTY, []byte("\x1b[5~"))
-			} else {
-				activeTerm.Scroll(a.paneRows / 2)
-				a.triggerRedraw()
-			}
-		case platform.ActionScrollDown:
-			if activeTerm.IsAlt() {
-				writePTY(activePTY, []byte("\x1b[6~"))
-			} else {
-				activeTerm.Scroll(-a.paneRows / 2)
-				a.triggerRedraw()
-			}
-		case platform.ActionScrollTop:
-			activeTerm.ScrollToTop()
-			a.triggerRedraw()
-		case platform.ActionScrollBottom:
-			activeTerm.ResetScroll()
-			a.triggerRedraw()
-		default:
-			if len(data) > 0 {
-				if len(data) == 1 && data[0] == 0x03 && activeTerm.HasSelection() {
-					a.win.SetClipboard(activeTerm.GetSelectedText())
-					activeTerm.ClearSelection()
-					a.triggerRedraw()
-				} else if len(data) == 1 && data[0] == 0x16 && !activeTerm.IsAlt() {
-					a.win.Paste()
-				} else {
-					if a.activeGhostText != "" && !activeTerm.IsAlt() {
-						isAcceptKey := (keysym == 0xff53) || (keysym == 0xff09 && (e.State&platform.ModShift) == 0)
-						if isAcceptKey {
-							if a.ghostEscapesSpace && len(a.currentInputBuffer) > 0 && a.currentInputBuffer[len(a.currentInputBuffer)-1] == ' ' && !strings.HasSuffix(a.currentInputBuffer, "\\ ") {
-								writePTY(activePTY, []byte{0x08, '\\', ' '})
-								a.currentInputBuffer = a.currentInputBuffer[:len(a.currentInputBuffer)-1] + "\\ "
-							}
-							toWrite := []byte(a.activeGhostText)
-							writePTY(activePTY, toWrite)
-							a.currentInputBuffer += a.activeGhostText
-							a.activeGhostText = ""
-							a.ghostEscapesSpace = false
-							activeTerm.ClearSelection()
-							activeTerm.ResetScroll()
-							a.triggerRedraw()
-							return false
-						}
-					}
-
-					if !activeTerm.IsAlt() {
-						if !activePTY.IsForegroundShell() || a.isPasswordPrompt(activeTerm) {
-							a.currentInputBuffer = ""
-							a.activeGhostText = ""
-							a.activeDiag = nil
-						} else {
-							isAlt := (e.State & platform.ModAlt) != 0
-							if isAlt && (keysym == 0xff0d || keysym == 0xff8d) && a.activeDiag != nil {
-								diag := diagnostics.Analyze(strings.TrimSpace(a.currentInputBuffer))
-								if diag != nil && diag.QuickFix != "" {
-									writePTY(activePTY, []byte{0x15})
-									writePTY(activePTY, []byte(diag.QuickFix))
-									a.currentInputBuffer = diag.QuickFix
-									a.updateGhostText()
-									a.updateDiagnostics()
-									activeTerm.ClearSelection()
-									activeTerm.ResetScroll()
-									a.triggerRedraw()
-									return false
-								}
-							}
-
-							if keysym == 0xff0d || keysym == 0xff8d {
-								a.capture(a.activePane(), time.Now(), true)
-								activeTerm.MarkCommand()
-								trimmedCmd := strings.TrimSpace(a.currentInputBuffer)
-								if len(trimmedCmd) >= 2 {
-									a.suggestEngine.Add(trimmedCmd)
-									if strings.HasPrefix(trimmedCmd, "alias ") || strings.HasPrefix(trimmedCmd, "abbr ") {
-										diagnostics.RegisterAliasFromLine(trimmedCmd)
-									}
-								}
-								a.currentInputBuffer = ""
-								a.activeGhostText = ""
-								a.activeDiag = nil
-							} else if keysym == 0xff08 {
-								if len(a.currentInputBuffer) > 0 {
-									_, size := utf8.DecodeLastRuneInString(a.currentInputBuffer)
-									a.currentInputBuffer = a.currentInputBuffer[:len(a.currentInputBuffer)-size]
-									a.updateGhostText()
-									a.updateDiagnostics()
-								}
-							} else if keysym == 0xff1b || (len(data) == 1 && (data[0] == 0x03 || data[0] == 0x15 || data[0] == 0x17 || data[0] == 0x0b || data[0] == 0x12)) {
-								a.currentInputBuffer = ""
-								a.activeGhostText = ""
-								a.activeDiag = nil
-							} else if keysym == 0xff09 || keysym == 0xff52 || keysym == 0xff54 {
-								a.currentInputBuffer = ""
-								a.activeGhostText = ""
-								a.activeDiag = nil
-							} else if len(data) > 0 && data[0] >= 32 && data[0] != 127 {
-								a.currentInputBuffer += data
-								a.updateGhostText()
-								a.updateDiagnostics()
-							}
-						}
-					}
-
-					activeTerm.ClearSelection()
-					writePTY(activePTY, []byte(data))
-					activeTerm.ResetScroll()
 					a.triggerRedraw()
 				}
 			}
@@ -1097,6 +880,12 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 		}
 		e = lastCfg
 
+		if scale := a.win.Scale(); scale > 0 && scale != a.displayScale {
+			_ = a.fontEngine.SetFontSize(a.fontEngine.FontSize() * scale / a.displayScale)
+			a.displayScale = scale
+			a.charW = a.fontEngine.CharWidth()
+			a.charH = a.fontEngine.CharHeight()
+		}
 		if e.Width != a.currentWidth || e.Height != a.currentHeight {
 			a.currentWidth = e.Width
 			a.currentHeight = e.Height
@@ -1116,11 +905,27 @@ func (a *App) handleEvent(ev platform.Event, pendingEvent *platform.Event, xEven
 
 	case platform.MappingNotifyEvent:
 
+	case platform.FocusInEvent:
+		a.windowFocused = true
+		a.canvas.SetWindowFocused(true)
+		a.reportFocus(true)
+		a.triggerRedraw()
+
 	case platform.FocusOutEvent:
+		a.windowFocused = false
+		a.canvas.SetWindowFocused(false)
+		a.reportFocus(false)
 		a.isSelecting = false
 		a.isDraggingScrollbar = false
-		if a.hoveredURL != nil {
+		a.mouseBtnHeld = false
+		// Releases for keys held across the focus change may never
+		// arrive; forget consumed presses so nothing stays stuck.
+		clear(a.consumedPress)
+		a.cancelPaneOpsDrag()
+		if a.hoveredURL != nil || a.hoveredLink != nil {
 			a.hoveredURL = nil
+			a.hoveredLink = nil
+			a.canvas.SetHoveredLink("", "")
 			a.triggerRedraw()
 		}
 
