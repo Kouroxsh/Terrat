@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -43,6 +44,11 @@ func newHeadlessApp(t *testing.T, w, h int) *App {
 		ctx:              ctx,
 		cancel:           cancel,
 	}
+	// Keep Rewind and session state inside the test's temp dir: the
+	// wired capture/restore paths must never touch the real ones.
+	a.rewindState().dirOverride = filepath.Join(t.TempDir(), "rewind")
+	a.sessionState().pathOverride = filepath.Join(t.TempDir(), "session.json")
+	a.sessionState().legacyOverride = filepath.Join(t.TempDir(), "layout.json")
 	t.Cleanup(a.Close)
 	if err := a.openTab("", "sleep", "60"); err != nil {
 		t.Skipf("PTY start not supported here: %v", err)

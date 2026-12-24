@@ -14,8 +14,18 @@ type HostStyle struct {
 	Color       string `json:"color,omitempty"`
 }
 type Config struct {
-	Rewind           bool                 `json:"rewind"`
-	RestoreLayout    bool                 `json:"restore_layout"`
+	Rewind        bool `json:"rewind"`
+	RestoreLayout bool `json:"restore_layout"`
+	// RestoreScrollback additionally persists pane scrollback text in
+	// the session state. It is separate from RestoreLayout (which only
+	// restores tabs, panes and working directories) and off by default:
+	// scrollback is terminal output, and storing it is its own opt-in.
+	RestoreScrollback bool `json:"restore_scrollback"`
+	// Rewind retention limits; zero means the built-in default
+	// (5000 entries, 64 MiB, 30 days). Bookmarks are exempt.
+	RewindMaxEntries int                  `json:"rewind_max_entries,omitempty"`
+	RewindMaxBytes   int64                `json:"rewind_max_bytes,omitempty"`
+	RewindMaxAgeDays int                  `json:"rewind_max_age_days,omitempty"`
 	ConfirmProdPaste bool                 `json:"confirm_prod_paste"`
 	SSHHosts         map[string]HostStyle `json:"ssh_hosts,omitempty"`
 
@@ -30,8 +40,21 @@ type Config struct {
 	BracketedPaste bool    `json:"bracketed_paste"`
 	// Welcomed is set once the first-run welcome has been completed.
 	Welcomed bool `json:"welcomed"`
+	// Keybindings overrides default shortcuts, action name to chord.
+	// See keybindings.go. Kept verbatim even when invalid so a Save does
+	// not silently drop what the user wrote; ResolveBindings judges it.
+	Keybindings map[string]string `json:"keybindings,omitempty"`
 
 	path string
+}
+
+// Path returns the file this config was loaded from or will be saved to,
+// or "" if it has not been associated with one yet.
+func (c *Config) Path() string {
+	if c == nil {
+		return ""
+	}
+	return c.path
 }
 
 func DefaultConfig() *Config {
@@ -112,7 +135,7 @@ func Load() *Config {
 		backupCorruptConfig(path)
 		return cfg
 	}
-	for key, target := range map[string]any{"rewind": &cfg.Rewind, "restore_layout": &cfg.RestoreLayout, "confirm_prod_paste": &cfg.ConfirmProdPaste, "ssh_hosts": &cfg.SSHHosts} {
+	for key, target := range map[string]any{"rewind": &cfg.Rewind, "restore_layout": &cfg.RestoreLayout, "restore_scrollback": &cfg.RestoreScrollback, "rewind_max_entries": &cfg.RewindMaxEntries, "rewind_max_bytes": &cfg.RewindMaxBytes, "rewind_max_age_days": &cfg.RewindMaxAgeDays, "confirm_prod_paste": &cfg.ConfirmProdPaste, "ssh_hosts": &cfg.SSHHosts} {
 		if v, ok := raw[key]; ok {
 			_ = json.Unmarshal(v, target)
 		}
@@ -170,6 +193,21 @@ func Load() *Config {
 			cfg.Welcomed = boolean
 		}
 	}
+	if v, ok := raw["keybindings"]; ok {
+		var bindings map[string]string
+		if err := json.Unmarshal(v, &bindings); err != nil {
+			fmt.Fprintf(os.Stderr, "terrat: ignoring keybindings in %s: %v\n", path, err)
+		} else {
+			cfg.Keybindings = bindings
+			if warnings, err := ValidateKeybindings(bindings); err != nil {
+				fmt.Fprintf(os.Stderr, "terrat: invalid keybindings in %s: %v\n", path, err)
+			} else {
+				for _, warning := range warnings {
+					fmt.Fprintf(os.Stderr, "terrat: %s\n", warning)
+				}
+			}
+		}
+	}
 
 	if cfg.Shell == "" && cfg.DefaultShell != "" {
 		cfg.Shell = cfg.DefaultShell
@@ -189,6 +227,18 @@ func Load() *Config {
 	}
 	if cfg.Opacity < 0.2 || cfg.Opacity > 1.0 {
 		cfg.Opacity = 0.95
+	}
+	if cfg.RewindMaxEntries < 0 || cfg.RewindMaxBytes < 0 || cfg.RewindMaxAgeDays < 0 {
+		fmt.Fprintf(os.Stderr, "terrat: negative rewind retention limit in %s, using defaults\n", path)
+		if cfg.RewindMaxEntries < 0 {
+			cfg.RewindMaxEntries = 0
+		}
+		if cfg.RewindMaxBytes < 0 {
+			cfg.RewindMaxBytes = 0
+		}
+		if cfg.RewindMaxAgeDays < 0 {
+			cfg.RewindMaxAgeDays = 0
+		}
 	}
 
 	return cfg

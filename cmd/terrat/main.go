@@ -4,10 +4,13 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/Kouroxsh/Terrat/internal/app"
 	"github.com/Kouroxsh/Terrat/internal/config"
 	"github.com/Kouroxsh/Terrat/internal/pty"
+	"github.com/Kouroxsh/Terrat/internal/session"
 	"github.com/Kouroxsh/Terrat/internal/terminal"
 )
 
@@ -63,6 +66,7 @@ func main() {
 	themeFlag := fs.String("theme", "", "Color theme override (terrat, terrat-light, tokyo-night, catppuccin-mocha, minecraft, tokyo-day, solarized-light)")
 	shellFlag := fs.String("shell", "", "Default shell override (e.g., bash, zsh)")
 	welcomeFlag := fs.Bool("welcome", false, "Show the first-run welcome again")
+	sessionServerFlag := fs.Bool("session-server", false, "Run the detach/reattach session server in the foreground (experimental; the window does not use it unless started separately)")
 
 	if err := fs.Parse(remainingArgs); err != nil {
 		if err == flag.ErrHelp {
@@ -74,6 +78,10 @@ func main() {
 	if *verFlag || *versionFlag {
 		fmt.Println(AppBanner)
 		return
+	}
+
+	if *sessionServerFlag {
+		os.Exit(runSessionServer())
 	}
 
 	appConfig := config.Load()
@@ -117,4 +125,31 @@ func main() {
 	}
 
 	os.Exit(a.ExitCode())
+}
+
+// runSessionServer runs the session server in the foreground until
+// interrupted. It is opt-in and experimental: nothing starts it
+// automatically, and the terminal window does not attach to it yet.
+// It exists so the server can be run and tested on its own; shells it
+// holds survive client disconnects, and stopping it (Ctrl+C, SIGTERM)
+// ends those shells.
+func runSessionServer() int {
+	path := session.DefaultSocketPath()
+	srv := session.NewServer(path)
+	if err := srv.Listen(); err != nil {
+		fmt.Fprintf(os.Stderr, "terrat: session server: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(os.Stderr, "terrat: session server listening on %s (Ctrl+C to stop)\n", path)
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sig
+		_ = srv.Close()
+	}()
+	if err := srv.Serve(); err != nil {
+		fmt.Fprintf(os.Stderr, "terrat: session server: %v\n", err)
+		return 1
+	}
+	return 0
 }

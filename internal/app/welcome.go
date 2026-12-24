@@ -5,7 +5,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/Kouroxsh/Terrat/internal/config"
 	"github.com/Kouroxsh/Terrat/internal/platform"
 	"github.com/Kouroxsh/Terrat/internal/render"
 	"github.com/Kouroxsh/Terrat/internal/terminal"
@@ -85,7 +84,7 @@ func (a *App) applyWelcomeResult(r welcome.Result) {
 	a.config.FontSize = a.fontEngine.FontSize()
 	a.config.Opacity = r.Opacity
 	a.config.Welcomed = true
-	if err := config.Save(a.config); err != nil {
+	if err := a.saveConfig(); err != nil {
 		fmt.Fprintf(os.Stderr, "terrat: could not save settings: %v\n", err)
 	}
 }

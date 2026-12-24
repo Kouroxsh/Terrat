@@ -64,7 +64,7 @@ func TestParseMultiplePairs(t *testing.T) {
 }
 
 func TestSelectionTargets(t *testing.T) {
-	w := &Window{AtomTargets: 1, AtomUtf8String: 2, AtomText: 3, AtomIncr: 4, AtomMultiple: 5, AtomTimestamp: 6}
+	w := &x11Window{AtomTargets: 1, AtomUtf8String: 2, AtomText: 3, AtomIncr: 4, AtomMultiple: 5, AtomTimestamp: 6}
 	got := w.selectionTargets()
 	want := []uint32{1, 2, uint32(xproto.AtomString), 3, 4, 5, 6}
 	if len(got) != len(want) {
@@ -76,14 +76,14 @@ func TestSelectionTargets(t *testing.T) {
 		}
 	}
 
-	w2 := &Window{AtomTargets: 1, AtomUtf8String: 2}
+	w2 := &x11Window{AtomTargets: 1, AtomUtf8String: 2}
 	if got := w2.selectionTargets(); len(got) != 3 {
 		t.Fatalf("minimal selectionTargets = %v, want 3 entries", got)
 	}
 }
 
 func TestSelectionTimestamp(t *testing.T) {
-	w := &Window{}
+	w := &x11Window{}
 	w.clipboardTime = 424242
 
 	if got := w.selectionTimestamp(xproto.Atom(999)); got != 424242 {

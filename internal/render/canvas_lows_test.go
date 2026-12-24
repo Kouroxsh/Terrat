@@ -14,8 +14,9 @@ func TestDisplayWidth(t *testing.T) {
 	if got := displayWidth("سلام"); got != 4 {
 		t.Fatalf("displayWidth(سلام) = %d, want 4", got)
 	}
-	if got := displayWidth("💡 hi"); got != 4 {
-		t.Fatalf("displayWidth(💡 hi) = %d, want 4", got)
+	// The bulb is a wide emoji: two cells, not one rune.
+	if got := displayWidth("💡 hi"); got != 5 {
+		t.Fatalf("displayWidth(💡 hi) = %d, want 5", got)
 	}
 }
 
